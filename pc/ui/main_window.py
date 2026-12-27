@@ -91,6 +91,7 @@ class MainWindow(FluentWindow):
             on_error=self._relay.share_error.emit,
             on_ime_proxy_toggle=self._relay.ime_proxy_toggle.emit,
             get_adb_serial=lambda: self._usb_serial,
+            get_ime_proxy_hwnd=lambda: int(self._ime_proxy.winId()) if self._ime_proxy.isVisible() else 0,
         )
         self.clipboard = ClipboardSyncManager(
             self.host.send_json,
@@ -1194,11 +1195,13 @@ class MainWindow(FluentWindow):
             self._input_counts["mouse"] += 1
             self.share.on_mouse(name, x, y, delta)
 
-    def _on_key_event(self, name: str, text: str, down: bool) -> None:
+    def _on_key_event(self, name: str, text: str, down: bool) -> bool:
         if self._mode == Mode.SHARE:
-            if down:
+            consumed = bool(self.share.on_key(name, text, down))
+            if down and consumed:
                 self._input_counts["keyboard"] += 1
-            self.share.on_key(name, text, down)
+            return consumed
+        return False
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

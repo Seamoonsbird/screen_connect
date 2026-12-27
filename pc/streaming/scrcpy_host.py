@@ -812,10 +812,42 @@ class ScrcpyUhidKeyboard:
                 self._ready.clear()
                 return False
 
-    def release_all(self) -> None:
-        """Release all stuck keys/modifiers (e.g. when cursor leaves Android)."""
+    def has_pressed_keys(self) -> bool:
         with self._lock:
-            if not self._mod_mask and not self._pressed_keys:
+            return bool(self._mod_mask or self._pressed_keys)
+
+    def release_key_if_pressed(self, vk_name: str) -> bool:
+        """Release `vk_name` ONLY if it is currently pressed in our UHID state.
+
+        Called unconditionally on key-UP even after focus has left Android so a
+        key pressed right before blur/submit can NEVER remain stuck down!
+        """
+        mod_bit = _VK_TO_HID_MODIFIER.get(vk_name)
+        hid_key = _VK_TO_HID_KEY.get(vk_name)
+        if mod_bit is None and hid_key is None:
+            return False
+        with self._lock:
+            changed = False
+            if mod_bit is not None and (self._mod_mask & mod_bit):
+                self._mod_mask &= ~mod_bit
+                changed = True
+            if hid_key is not None and hid_key in self._pressed_keys:
+                self._pressed_keys.remove(hid_key)
+                changed = True
+            if not changed:
+                return False
+            s = self._sock
+            if s is not None:
+                try:
+                    s.sendall(self._pack_input(self._mod_mask, self._pressed_keys))
+                except OSError:
+                    self._ready.clear()
+            return True
+
+    def release_all(self, force: bool = False) -> None:
+        """Release all pressed keys/modifiers (e.g. when focus leaves or enters Android)."""
+        with self._lock:
+            if not force and not self._mod_mask and not self._pressed_keys:
                 return
             self._mod_mask = 0
             self._pressed_keys.clear()

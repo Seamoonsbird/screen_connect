@@ -273,7 +273,7 @@ class MyAccessibilityService : AccessibilityService() {
         NativeLogBridge.info("A11Y", "无障碍服务已连接", dumpWindowFocusDiagnostics())
     }
 
-    private fun evaluateInputState(eventSource: AccessibilityNodeInfo?) {
+    private fun evaluateInputState(eventSource: AccessibilityNodeInfo?, forceEmitActive: Boolean = false) {
         val imeVisible = runCatching {
             windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
         }.getOrDefault(false)
@@ -302,7 +302,8 @@ class MyAccessibilityService : AccessibilityService() {
             editableNode?.recycle()
         }
 
-        if (active != lastActive || (active && text != lastText)) {
+        val shouldEmit = active != lastActive || (active && text != lastText) || (active && forceEmitActive)
+        if (shouldEmit) {
             val changedActive = active != lastActive
             lastActive = active
             lastText = text
@@ -318,13 +319,20 @@ class MyAccessibilityService : AccessibilityService() {
         if (event == null) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val src = event.source
+                // Re-emit focus when user explicitly taps/focuses an editable Android field
+                // so PC's focus mutex flips back to Android even if lastActive was already true!
+                evaluateInputState(src, forceEmitActive = (src?.isEditable == true))
+                @Suppress("DEPRECATION")
+                src?.recycle()
+            }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 val src = event.source
-                evaluateInputState(src)
+                evaluateInputState(src, forceEmitActive = false)
                 @Suppress("DEPRECATION")
                 src?.recycle()
             }

@@ -9,6 +9,7 @@ import ctypes
 import logging
 import threading
 import time
+from ctypes import wintypes
 
 from adb import inject_android_keycode, inject_android_swipe, inject_android_tap
 from models import ImeMode
@@ -19,7 +20,65 @@ from .share_window_tracker import ShareWindowTracker
 log = logging.getLogger("screenconnect.share")
 
 user32 = ctypes.windll.user32
+imm32 = ctypes.windll.imm32
 _VDD_HZ = 60
+
+GUI_CARETBLINKING = 0x00000001
+WM_IME_CONTROL = 0x0283
+IMC_GETOPENSTATUS = 0x0005
+SMTO_ABORTIFHUNG = 0x0002
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", _RECT),
+    ]
+
+
+def _snapshot_windows_focus() -> tuple[int, int, int, bool, bool]:
+    """Read current Windows foreground/control/caret/IME state without blocking hung apps."""
+    fg = int(user32.GetForegroundWindow() or 0)
+    tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) or 0) if fg else 0
+    gui = _GUITHREADINFO()
+    gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    hwnd_focus = 0
+    hwnd_caret = 0
+    caret_blink = False
+    if user32.GetGUIThreadInfo(tid, ctypes.byref(gui)):
+        hwnd_focus = int(gui.hwndFocus or 0)
+        hwnd_caret = int(gui.hwndCaret or 0)
+        caret_blink = bool(gui.flags & GUI_CARETBLINKING)
+    ime_open = False
+    target_hwnd = hwnd_focus or fg
+    if target_hwnd:
+        ime_hwnd = int(imm32.ImmGetDefaultIMEWnd(wintypes.HWND(target_hwnd)) or 0)
+        if ime_hwnd:
+            res = ctypes.c_size_t(0)
+            ok = user32.SendMessageTimeoutW(
+                wintypes.HWND(ime_hwnd),
+                WM_IME_CONTROL,
+                IMC_GETOPENSTATUS,
+                0,
+                SMTO_ABORTIFHUNG,
+                30,
+                ctypes.byref(res),
+            )
+            if ok:
+                ime_open = bool(res.value)
+    return (fg, hwnd_focus, hwnd_caret, caret_blink, ime_open)
 
 # Map Windows virtual key names -> Android KeyEvent keycodes (for native Android IME!)
 _VK_TO_AKEYCODE: dict[str, int] = {
@@ -60,13 +119,15 @@ class ShareController:
     """Share mode: owns tablet-sized VDD, routes cursor/keys, and tracks floating PC windows."""
 
     def __init__(self, host, monitor, settings, on_error=None,
-                 on_ime_proxy_toggle=None, get_adb_serial=None) -> None:
+                 on_ime_proxy_toggle=None, get_adb_serial=None,
+                 get_ime_proxy_hwnd=None) -> None:
         self._host = host
         self._monitor = monitor
         self._settings = settings
         self._on_error = on_error
         self._on_ime_proxy_toggle = on_ime_proxy_toggle
         self._get_adb_serial = get_adb_serial
+        self._get_ime_proxy_hwnd = get_ime_proxy_hwnd
 
         self._tablet_w = 0
         self._tablet_h = 0
@@ -78,6 +139,10 @@ class ShareController:
         self._cursor_on_vdd = False
         self._android_editable_focus = False
         self._android_focus_text = ""
+        # Bidirectional mutual-exclusion input focus owner ("windows" | "android"):
+        # whichever device LAST gained input focus owns the keyboard exclusively!
+        self._input_owner: str = "windows"
+        self._last_win_focus_sig: tuple[int, int, int, bool, bool] = (0, 0, 0, False, False)
         self._cursor_x = 0.0
         self._cursor_y = 0.0
         self._left_down = False
@@ -164,6 +229,7 @@ class ShareController:
         self._drag_points.clear()
         self._android_editable_focus = False
         self._android_focus_text = ""
+        self._input_owner = "windows"
         if self._on_ime_proxy_toggle:
             self._on_ime_proxy_toggle(False, "")
 
@@ -183,6 +249,8 @@ class ShareController:
             last_l = False
             last_r = False
             last_os_sync = time.monotonic() - 2.2  # first OS rect sync ~0.8s after enter()
+            last_win_focus_poll = 0.0
+            self._last_win_focus_sig = _snapshot_windows_focus()
             pt = _POINT()
             while not self._poll_stop.wait(0.016):
                 if self._vdd is None:
@@ -191,6 +259,12 @@ class ShareController:
                 if now_mono - last_os_sync >= 3.0:
                     last_os_sync = now_mono
                     self._refresh_vdd_rect_from_os()
+                # Detect Windows foreground/caret/IME activation every ~80ms:
+                # if a Windows app newly receives focus, caret, or IME open, Windows
+                # becomes the last-focused device and exclusively owns keyboard input!
+                if now_mono - last_win_focus_poll >= 0.08:
+                    last_win_focus_poll = now_mono
+                    self._check_windows_focus_changed()
                 if user32.GetCursorPos(ctypes.byref(pt)):
                     cur = (int(pt.x), int(pt.y))
                     # Only synthesize move when WH_MOUSE_LL has been silent (>60ms),
@@ -249,14 +323,70 @@ class ShareController:
             # Fallback to recreate if driver rejected in-place rotation
             self.enter(w, h, rotation or 0)
 
+    # ---- Bidirectional input focus mutex (last-focused device wins!) --------
+    def _set_input_owner(self, owner: str, reason: str) -> None:
+        if owner not in ("windows", "android"):
+            return
+        if self._input_owner == owner:
+            return
+        prev = self._input_owner
+        self._input_owner = owner
+        # CRITICAL: Always send an all-zeros HID report on EVERY focus transition
+        # so no key held across blur/submit/switch can ever remain stuck on Android!
+        if self._uhid_kbd is not None:
+            self._uhid_kbd.release_all(force=True)
+        log.info("share focus mutex: %s -> %s (%s)", prev, owner, reason)
+        self._update_ime_proxy()
+
+    def _check_windows_focus_changed(self) -> None:
+        try:
+            sig = _snapshot_windows_focus()
+        except Exception:
+            return
+        prev = self._last_win_focus_sig
+        if sig == prev:
+            return
+        self._last_win_focus_sig = sig
+        fg, hwnd_focus, hwnd_caret, caret_blink, ime_open = sig
+        proxy_hwnd = int(self._get_ime_proxy_hwnd() or 0) if self._get_ime_proxy_hwnd else 0
+        if proxy_hwnd and fg == proxy_hwnd:
+            # User clicked our own Win IME bar -> keep focus owned by Android!
+            return
+        if self._input_owner == "android":
+            # Windows foreground app, focused control, caret, or IME state changed ->
+            # Windows is now the latest focused device!
+            fg_changed = fg != prev[0] and fg != 0
+            ctrl_changed = hwnd_focus != prev[1] and hwnd_focus != 0
+            caret_gained = (hwnd_caret != 0 and hwnd_caret != prev[2]) or (caret_blink and not prev[3])
+            ime_opened = ime_open and not prev[4]
+            if fg_changed or ctrl_changed or caret_gained or ime_opened:
+                self._set_input_owner(
+                    "windows",
+                    f"win focus/ime changed fg={fg} focus={hwnd_focus} caret={hwnd_caret} ime={ime_open}",
+                )
+
     # ---- Android input focus + floating window reverse input ----------------
     def on_android_focus(self, editable: bool, text: str = "") -> None:
-        """Android AccessibilityService reports editable focus state and current field text."""
+        """Android AccessibilityService / ImeService reports editable focus state and live text."""
+        prev_editable = self._android_editable_focus
         self._android_editable_focus = editable
         self._android_focus_text = text if editable else ""
+        if editable:
+            # Android just opened, clicked, or focused an input field ->
+            # Android is now the latest focused device!
+            if self._input_owner != "android":
+                self._last_win_focus_sig = _snapshot_windows_focus()
+                self._set_input_owner("android", "android input box focused/clicked")
+        elif prev_editable:
+            # Android lost input focus -> ALWAYS release any pressed UHID keys immediately!
+            if self._uhid_kbd is not None:
+                self._uhid_kbd.release_all(force=True)
+            self._set_input_owner("windows", "android input box blurred")
         self._update_ime_proxy()
 
     def on_share_window_input(self, data: dict) -> None:
+        if data.get("type") == "down":
+            self._set_input_owner("windows", "android tapped floating PC window")
         self._tracker.handle_android_input(data)
 
     def handle_inject_fallback(self, data: dict) -> None:
@@ -322,6 +452,13 @@ class ShareController:
 
         pos = self._resolve(x, y)
         if pos is None:
+            if name in ("ldown", "rdown") and self._input_owner == "android":
+                # Clicking on primary Windows monitor transfers input focus back to Windows
+                fg = int(user32.GetForegroundWindow() or 0)
+                proxy_hwnd = int(self._get_ime_proxy_hwnd() or 0) if self._get_ime_proxy_hwnd else 0
+                if not (proxy_hwnd and fg == proxy_hwnd):
+                    self._last_win_focus_sig = _snapshot_windows_focus()
+                    self._set_input_owner("windows", "mouse clicked on PC monitor")
             if self._on_tablet or self._cursor_on_vdd:
                 self._on_tablet = False
                 self._cursor_on_vdd = False
@@ -330,7 +467,7 @@ class ShareController:
                 self._drag_points.clear()
                 self._last_vmouse_norm = (-1.0, -1.0)
                 if self._uhid_kbd is not None:
-                    self._uhid_kbd.release_all()
+                    self._uhid_kbd.release_all(force=True)
                 log.info("share: cursor returned to PC (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
@@ -342,11 +479,16 @@ class ShareController:
         # so Android's pointer overlay stays visibly rendered on top of the floating window!
         nx, ny = pos
         if self._point_hits_vdd_window(x, y):
+            if name in ("ldown", "rdown") and self._input_owner == "android":
+                self._last_win_focus_sig = _snapshot_windows_focus()
+                self._set_input_owner("windows", "mouse clicked Windows app on VDD")
             if self._on_tablet:
                 self._on_tablet = False
                 self._left_down = False
                 self._dragging = False
                 self._drag_points.clear()
+                if self._uhid_kbd is not None:
+                    self._uhid_kbd.release_all(force=True)
                 log.info("share: cursor entered Windows app on VDD (%.0f, %.0f) — keeping Android cursor visible", x, y)
                 self._update_ime_proxy()
             if name == "move":
@@ -373,6 +515,9 @@ class ShareController:
                     if (abs(nx - lx) > 0.008 or abs(ny - ly) > 0.008) and len(self._drag_points) < 30:
                         self._drag_points.append([round(nx, 4), round(ny, 4)])
         elif name == "ldown":
+            # Clicking on Android makes Android the latest focused device!
+            self._last_win_focus_sig = _snapshot_windows_focus()
+            self._set_input_owner("android", "mouse clicked on Android")
             self._left_down = True
             self._dragging = False
             self._down_norm = (nx, ny)
@@ -440,33 +585,51 @@ class ShareController:
         if kbd is not None:
             kbd.stop()
 
-    def on_key(self, name: str, text: str, down: bool) -> None:
-        # Forward Windows keyboard when cursor is on Android OR Android has active text focus
-        if not (self._on_tablet or self._android_editable_focus):
-            return
+    def on_key(self, name: str, text: str, down: bool) -> bool:
+        """Route key event under strict Win/Android focus mutex.
+
+        Returns True to SUPPRESS the key from Windows (so it goes exclusively to
+        Android), or False to let Windows handle it normally.
+        """
+        # 1. CRITICAL: Always forward key-UP for any key currently held in UHID,
+        #    even if focus already left Android (prevents stuck/repeating keys!).
+        if not down:
+            if self._uhid_kbd is not None:
+                self._uhid_kbd.release_key_if_pressed(name)
+            return False
+
+        # 2. Windows escape shortcuts (Win key / Alt+Tab / Alt+Esc) immediately hand focus to Windows
+        if name in ("MetaLeft", "MetaRight"):
+            self._set_input_owner("windows", f"Windows key ({name}) pressed")
+            return False
+        alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+        if alt_down and name in ("Tab", "Escape", "F4"):
+            self._set_input_owner("windows", f"Windows shortcut Alt+{name}")
+            return False
+
+        # 3. Strict focus mutex: ONLY forward to Android when Android is the last-focused owner!
+        if self._input_owner != "android":
+            return False
+
         if self._settings.ime_mode == ImeMode.WINDOWS.value:
-            # Windows top-center IME bar handles composition & calls send_committed_text()
-            return
-        # Android IME mode:
-        # 1. Preferred: real kernel `/dev/uhid` USB HID keyboard via scrcpy-server!
-        #    Passes press & release (including Shift/Ctrl/Alt) directly through Android's
-        #    Linux input subsystem so 3rd-party Pinyin IMEs (Sogou/Baidu/Gboard/Honor)
-        #    pop up native Chinese Pinyin candidates!
+            # Windows top-center IME bar owns typing & commits Chinese text to Android
+            return False
+
+        # 4. Android IME mode: send EXCLUSIVELY to Android (suppress from Windows!)
         if self._uhid_kbd is not None and self._uhid_kbd.is_ready:
-            if self._uhid_kbd.send_key_event(name, down):
-                return
+            if self._uhid_kbd.send_key_event(name, True):
+                return True
         elif self._uhid_kbd is None:
             self._sync_uhid_keyboard()
 
-        # 2. Fallback (only on key press) when ADB/UHID is unavailable (WiFi-only)
-        if not down:
-            return
+        # Fallback when ADB/UHID is unavailable (WiFi-only)
         serial = self._get_adb_serial() if self._get_adb_serial else None
         kc = _VK_TO_AKEYCODE.get(name)
         if serial and kc is not None:
             if inject_android_keycode(serial, kc):
-                return
-        self._host.send_json({"t": "vkey", "name": name, "text": text, "down": down})
+                return True
+        self._host.send_json({"t": "vkey", "name": name, "text": text, "down": True})
+        return True
 
     def send_committed_text(self, text: str) -> None:
         """Called by WindowsImeProxyWindow when Chinese/text is committed on PC primary monitor."""
@@ -485,11 +648,12 @@ class ShareController:
         self._sync_uhid_keyboard()
         if not self._on_ime_proxy_toggle:
             return
-        # Show the top-center Windows IME bar ONLY when Windows IME mode is active
-        # AND Android actually needs text input (soft keyboard open or EditText focused)!
+        # Show the top-center Windows IME bar ONLY when Windows IME mode is active,
+        # Android is the current focus owner, AND Android has an active input box!
         should_show = (
             self._vdd is not None
             and self._settings.ime_mode == ImeMode.WINDOWS.value
+            and self._input_owner == "android"
             and self._android_editable_focus
         )
         self._on_ime_proxy_toggle(should_show, self._android_focus_text)
