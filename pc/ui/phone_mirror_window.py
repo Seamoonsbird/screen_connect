@@ -433,7 +433,9 @@ class PhoneMirrorWindow(QWidget):
         if always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
+        from .app_icon import get_app_icon
         self.setWindowTitle("ScreenConnect · 应用流转" if is_child else "ScreenConnect · 安卓设备镜像")
+        self.setWindowIcon(get_app_icon())
         self.setMinimumSize(240, 260)
         self.resize(360, 760)
         self.setMouseTracking(True)

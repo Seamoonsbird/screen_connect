@@ -373,18 +373,25 @@ def nearest_supported_mode(modes: list[tuple[int, int, int]],
         orient_mismatch = 0 if ((mw >= mh) == want_landscape) else 1
         req_short = min(width, height)
         cand_short = min(mw, mh)
-        # CRITICAL: Never downgrade a 1080p/2K/4K 16:10 tablet to 1280x800 (~720p)
-        # just to match aspect ratio! Prioritize keeping >= 85% of requested resolution first.
-        too_small = 0 if cand_short >= int(req_short * 0.85) else 1
+        # Guard against downgrading 1080p/2K/4K down to tiny 800p/720p modes,
+        # while STILL prioritizing aspect-ratio match BEFORE exact short-edge pixel
+        # equality so a 16:10 / 3:2 tablet gets 1920x1200 / 1680x1050 / 2560x1600
+        # (zero black bars!) instead of 16:9 1920x1080!
+        min_acceptable_short = int(req_short * 0.78) if req_short >= 1000 else int(req_short * 0.70)
+        too_small = 0 if cand_short >= min_acceptable_short else 1
         short_diff = abs(cand_short - req_short)
-        aspect = abs(mw / mh - width / height) if mh else 0.0
+        aspect_err = abs(mw / mh - width / height) if mh else 0.0
+        # Bucket aspect error to 0.04 so near-identical ratios (e.g. 16:10 vs 1.58)
+        # prefer the closest resolution tier, while 16:9 (err ~0.18) always loses to 16:10!
+        aspect_bucket = int(round(aspect_err / 0.04))
         area_diff = abs(mw * mh - width * height)
         return (
             0 if exact else 1,
             orient_mismatch,
             too_small,
+            aspect_bucket,
             short_diff,
-            round(aspect, 2),
+            round(aspect_err, 3),
             area_diff,
             abs((mhz or 0) - (hz or 0)),
         )

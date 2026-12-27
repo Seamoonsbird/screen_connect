@@ -24,8 +24,10 @@ def main() -> None:
     from qfluentwidgets import Theme, setTheme
     from tray import Tray
     from ui import MainWindow
+    from ui.app_icon import get_app_icon
 
     app = QApplication(sys.argv)
+    app.setWindowIcon(get_app_icon())
     setTheme(Theme.AUTO)
     win = MainWindow()
     tray = Tray(win.show_window, win.quit_app)

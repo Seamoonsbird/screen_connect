@@ -302,34 +302,25 @@ class SettingsPage(QWidget):
         rl.addWidget(self.rdp_status_label)
         layout.addWidget(rdp_card)
 
-        # ---------- Card 5: Moonlight (Sunshine / Apollo) Settings ----------
+        # ---------- Card 5: Built-in Moonlight Engine (Headless Portable Sunshine) ----------
         ml_card = CardWidget(content)
         mll = QVBoxLayout(ml_card)
         mll.setContentsMargins(16, 14, 16, 14)
         mll.setSpacing(8)
-        mll.addWidget(StrongBodyLabel("Moonlight 协议参数（Sunshine / Apollo）", ml_card))
+        mll.addWidget(StrongBodyLabel("Moonlight 协议内置引擎（静默免配置）", ml_card))
 
         self.ml_status_label = BodyLabel("状态: 检测中…", ml_card)
         self.ml_status_label.setWordWrap(True)
         mll.addWidget(self.ml_status_label)
 
         ml_btn_row = QHBoxLayout()
-        self.ml_download_btn = PrimaryPushButton("一键下载 Sunshine 便携版", ml_card)
+        self.ml_download_btn = PrimaryPushButton("重新下载内置 Sunshine", ml_card)
         self.ml_download_btn.clicked.connect(self._download_sunshine)
         self.ml_refresh_btn = PushButton("刷新状态", ml_card)
         self.ml_refresh_btn.clicked.connect(self.refresh_backend_status)
         ml_btn_row.addWidget(self.ml_download_btn)
         ml_btn_row.addWidget(self.ml_refresh_btn)
         mll.addLayout(ml_btn_row)
-
-        pin_row = QHBoxLayout()
-        self.ml_pin_edit = LineEdit(ml_card)
-        self.ml_pin_edit.setPlaceholderText("输入安卓设备显示的 4 位配对 PIN")
-        self.ml_pin_btn = PushButton("完成配对", ml_card)
-        self.ml_pin_btn.clicked.connect(self._submit_moonlight_pin)
-        pin_row.addWidget(self.ml_pin_edit, 1)
-        pin_row.addWidget(self.ml_pin_btn)
-        mll.addLayout(pin_row)
         layout.addWidget(ml_card)
 
         layout.addStretch(1)
@@ -511,13 +502,21 @@ class SettingsPage(QWidget):
 
         ml = self._win.moonlight_host.detect_status()
         if ml["running"]:
-            self.ml_status_label.setText(f"状态: Sunshine/Apollo 运行中 (:{ml['http_port']})")
-            self.ml_download_btn.setEnabled(False)
+            self.ml_status_label.setText(
+                f"状态: 内置 Sunshine 静默运行中 (:{ml['http_port']}) · 已自动免配对，无需手动配置"
+            )
+            self.ml_download_btn.setVisible(False)
+        elif ml["bundled"]:
+            self.ml_status_label.setText(
+                "状态: 已内置便携版 Sunshine（tools/sunshine），切到 Moonlight 时自动静默拉起并完成免配对证书认证，无需网页端设置账号密码"
+            )
+            self.ml_download_btn.setVisible(False)
         elif ml["installed"]:
-            self.ml_status_label.setText(f"状态: 已安装 ({ml['path']})，切到 Moonlight 时自动启动")
-            self.ml_download_btn.setEnabled(False)
+            self.ml_status_label.setText(f"状态: 已检测到 Sunshine ({ml['path']})，切到 Moonlight 时自动拉起")
+            self.ml_download_btn.setVisible(False)
         else:
-            self.ml_status_label.setText("状态: 未检测到 Sunshine/Apollo（可点击下方一键下载便携版）")
+            self.ml_status_label.setText("状态: 未找到 tools/sunshine/sunshine.exe（可点击下方重新下载）")
+            self.ml_download_btn.setVisible(True)
             self.ml_download_btn.setEnabled(True)
 
     def _download_sunshine(self) -> None:
@@ -544,14 +543,3 @@ class SettingsPage(QWidget):
             InfoBar.success("Sunshine 下载完成", msg, duration=4000, parent=self)
         else:
             InfoBar.error("Sunshine 下载失败", msg, duration=5000, parent=self)
-
-    def _submit_moonlight_pin(self) -> None:
-        pin = self.ml_pin_edit.text().strip()
-        if not pin:
-            return
-        ok = self._win.moonlight_host.submit_pin(pin)
-        if ok:
-            self.ml_pin_edit.clear()
-            InfoBar.success("配对成功", "Moonlight PIN 配对完成", duration=2500, parent=self)
-        else:
-            InfoBar.error("配对失败", "请确认 Sunshine 已启动且 PIN 正确", duration=3500, parent=self)

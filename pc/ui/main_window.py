@@ -151,8 +151,9 @@ class MainWindow(FluentWindow):
         self._input_window = (time.monotonic(), dict(self._input_counts))
         self._tray = None
 
+        from .app_icon import get_app_icon
         self.setWindowTitle("ScreenConnect · 多屏协同")
-        self.setWindowIcon(FluentIcon.CONNECT.icon())
+        self.setWindowIcon(get_app_icon())
         self.resize(540, 780)
 
         # Pages
@@ -993,6 +994,7 @@ class MainWindow(FluentWindow):
             self.rdp_host.port,
             self.settings.moonlight_http_port,
             self.settings.moonlight_https_port,
+            48010,  # Moonlight RTSP control port
         ]
         threading.Thread(
             target=setup_reverse_ports,

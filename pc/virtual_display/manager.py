@@ -74,6 +74,17 @@ class VirtualDisplaySession:
                                         name="vdd-keepalive")
         self._thread.start()
 
+        # Best-effort: register the exact requested Android aspect-ratio mode into
+        # Parsec VDD custom preset slot 0 BEFORE add_display() (succeeds silently
+        # when elevated, so arbitrary tablet ratios like 2500x1640 / 1648x1080
+        # appear directly in EnumDisplaySettingsExW with zero black bars!).
+        try:
+            existing = mode.list_presets()
+            if not any(p["width"] == base_w and p["height"] == base_h for p in existing):
+                mode.add_preset(0, base_w, base_h, int(self.hz or 60))
+        except OSError:
+            pass  # unelevated — falls back cleanly to aspect-matched built-in VDD mode
+
         before_vdd = {d.device for d in device.attached_vdd_displays()}
 
         index = vdd.add_display()

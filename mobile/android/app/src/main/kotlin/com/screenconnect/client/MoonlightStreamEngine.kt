@@ -3,18 +3,22 @@ package com.screenconnect.client
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Base64
 import android.util.Log
 import android.view.Surface
 import io.flutter.view.TextureRegistry
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -109,6 +113,8 @@ class MoonlightStreamEngine(
         bitrateKbps: Int,
         codecName: String,
         appName: String,
+        clientP12B64: String = "",
+        clientP12Pass: String = "screenconnect",
     ): Long {
         stop()
         if (!MoonlightNativeBridge.loaded) {
@@ -131,30 +137,44 @@ class MoonlightStreamEngine(
 
         workerThread = Thread({
             try {
-                // Step 1: Query Sunshine/Apollo /serverinfo over HTTP
+                val sslCtx = buildSslContext(clientP12B64, clientP12Pass)
                 val uniqueId = "0123456789ABCDEF"
-                val serverInfoXml = httpGet("http://$host:$httpPort/serverinfo?uniqueid=$uniqueId&uuid=${UUID.randomUUID()}")
+
+                // Step 1: Query Sunshine /serverinfo (prefer mTLS HTTPS so PairStatus=1 immediately!)
+                val serverInfoXml = runCatching {
+                    httpsGet(sslCtx, "https://$host:$httpsPort/serverinfo?uniqueid=$uniqueId&uuid=${UUID.randomUUID()}")
+                }.getOrElse {
+                    httpGet("http://$host:$httpPort/serverinfo?uniqueid=$uniqueId&uuid=${UUID.randomUUID()}")
+                }
                 val appVersion = extractXmlTag(serverInfoXml, "appversion") ?: "7.1.431.-1"
                 val gfeVersion = extractXmlTag(serverInfoXml, "GfeVersion") ?: "3.23.0.74"
                 val codecSupport = extractXmlTag(serverInfoXml, "ServerCodecModeSupport")?.toIntOrNull() ?: 0x101
                 val pairStatus = extractXmlTag(serverInfoXml, "PairStatus") ?: "0"
 
                 if (pairStatus != "1") {
-                    // Generate 4-digit PIN and notify Dart/PC to auto-approve via Sunshine API!
                     val pin = "%04d".format(SecureRandom().nextInt(10000))
-                    Log.i(TAG, "Sunshine not paired yet; requesting PIN=$pin approval")
+                    Log.i(TAG, "Sunshine not pre-paired; requesting auto PIN=$pin approval")
                     onEvent(mapOf("type" to "moonlight_pin", "pin" to pin))
                 }
 
-                // Step 2: Generate AES session key + request /launch
+                // Step 2: Resolve real Desktop appId via mTLS /applist (zero user setup!)
+                val appListXml = runCatching {
+                    httpsGet(sslCtx, "https://$host:$httpsPort/applist?uniqueid=$uniqueId&uuid=${UUID.randomUUID()}")
+                }.getOrDefault("")
+                val appId = extractXmlTag(appListXml, "ID") ?: "881448767"
+
+                // Step 3: Generate AES session key + request /launch via mTLS
                 val riKey = ByteArray(16).also { SecureRandom().nextBytes(it) }
                 val riKeyHex = riKey.joinToString("") { "%02x".format(it) }
                 val riKeyId = SecureRandom().nextInt() and 0x7FFFFFFF
 
                 val launchUrl = "https://$host:$httpsPort/launch?uniqueid=$uniqueId&uuid=${UUID.randomUUID()}" +
-                    "&appid=881448767&mode=${width}x${height}x${fps}&additionalStates=1&sops=0" +
+                    "&appid=$appId&mode=${width}x${height}x${fps}&additionalStates=1&sops=0" +
                     "&rikey=$riKeyHex&rikeyid=$riKeyId&localAudioPlayMode=0&surroundAudioInfo=196610"
-                val launchXml = runCatching { httpsGetTrustAll(launchUrl) }.getOrDefault("")
+                val launchXml = runCatching { httpsGet(sslCtx, launchUrl) }.getOrElse { e ->
+                    Log.w(TAG, "Moonlight /launch failed: ${e.message}")
+                    ""
+                }
                 val rtspUrl = extractXmlTag(launchXml, "sessionUrl0") ?: "rtsp://$host:48010"
 
                 Log.i(TAG, "Starting moonlight-common-c -> $host (${width}x$height@${fps}fps, ${bitrateKbps}kbps)")
@@ -325,16 +345,35 @@ class MoonlightStreamEngine(
         return conn.inputStream.use { BufferedReader(InputStreamReader(it)).readText() }
     }
 
-    private fun httpsGetTrustAll(urlStr: String): String {
+    private fun buildSslContext(clientP12B64: String, clientP12Pass: String): SSLContext {
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(c: Array<X509Certificate>, a: String) {}
             override fun checkServerTrusted(c: Array<X509Certificate>, a: String) {}
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         })
-        val sc = SSLContext.getInstance("TLS")
-        sc.init(null, trustAll, SecureRandom())
+        var km: Array<javax.net.ssl.KeyManager>? = null
+        if (clientP12B64.isNotBlank()) {
+            runCatching {
+                val raw = Base64.decode(clientP12B64, Base64.DEFAULT)
+                val ks = KeyStore.getInstance("PKCS12")
+                val pwd = clientP12Pass.toCharArray()
+                ks.load(ByteArrayInputStream(raw), pwd)
+                val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+                kmf.init(ks, pwd)
+                km = kmf.keyManagers
+                Log.i(TAG, "Loaded pre-paired ScreenConnect mTLS client certificate")
+            }.onFailure { e ->
+                Log.w(TAG, "Failed loading pre-paired mTLS cert: ${e.message}")
+            }
+        }
+        return SSLContext.getInstance("TLS").apply {
+            init(km, trustAll, SecureRandom())
+        }
+    }
+
+    private fun httpsGet(sslCtx: SSLContext, urlStr: String): String {
         val conn = URL(urlStr).openConnection() as HttpsURLConnection
-        conn.sslSocketFactory = sc.socketFactory
+        conn.sslSocketFactory = sslCtx.socketFactory
         conn.setHostnameVerifier { _, _ -> true }
         conn.connectTimeout = 5000
         conn.readTimeout = 5000

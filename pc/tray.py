@@ -6,19 +6,17 @@ belong to the application, not a window). Right-click offers 「显示窗口」/
 """
 from __future__ import annotations
 
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
-from qfluentwidgets import FluentIcon, Theme
+from ui.app_icon import get_app_icon
 
 
 class Tray(QSystemTrayIcon):
     def __init__(self, on_show, on_quit) -> None:
-        # Windows tray (Shell_NotifyIcon) needs a raster icon: the SVG-backed
-        # QIcon that works for the title bar often fails to render here, in
-        # an accent color visible on both light and dark taskbars.
+        # Windows tray (Shell_NotifyIcon) needs a raster icon: get_app_icon()
+        # pre-renders our unified SVG badge at crisp 16..256 px pixmaps.
         super().__init__()
-        icon = QIcon(FluentIcon.CONNECT.icon(Theme.AUTO, "#0078D4").pixmap(32, 32))
-        self.setIcon(icon)
+        self.setIcon(get_app_icon())
         self.setToolTip("ScreenConnect")
 
         self.menu = QMenu()

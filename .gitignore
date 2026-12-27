@@ -35,7 +35,9 @@ target/
 pc/settings.json
 mobile/android/app/src/main/rust/sc_rdp_client/.cargo/config.toml
 
-# Downloaded runtime tool binaries (auto-fetched on setup)
-tools/sunshine/
+# Runtime generated configs & state
+pc/.sunshine_runtime/
+
+# Downloaded runtime tool binaries (optional external tools)
 tools/apollo/
 tools/freerdp/

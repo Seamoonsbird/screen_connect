@@ -213,8 +213,8 @@ class ShareController:
             return False
 
         dpi = int(getattr(self._settings, "pc_to_android_dpi", 0) or 0)
-        if dpi > 0 and dev.device_name:
-            set_display_dpi_scale(dev.device_name, dpi)
+        if dpi > 0 and dev.device:
+            set_display_dpi_scale(dev.device, dpi)
 
         self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)

@@ -88,9 +88,14 @@ object StreamEngineManager : FlutterPlugin, MethodChannel.MethodCallHandler {
                     val httpPort = call.argument<Int>("httpPort") ?: 47989
                     val httpsPort = call.argument<Int>("httpsPort") ?: 47984
                     val appName = call.argument<String>("appName") ?: "Desktop"
+                    val clientP12B64 = call.argument<String>("clientP12B64") ?: ""
+                    val clientP12Pass = call.argument<String>("clientP12Pass") ?: "screenconnect"
                     val eng = MoonlightStreamEngine(reg, ::emitEvent)
                     moonlightEngine = eng
-                    eng.start(host, httpPort, httpsPort, w, h, fps, bitrateKbps, codec, appName)
+                    eng.start(
+                        host, httpPort, httpsPort, w, h, fps, bitrateKbps, codec, appName,
+                        clientP12B64, clientP12Pass,
+                    )
                 } else {
                     val port = call.argument<Int>("port") ?: 3390
                     val user = call.argument<String>("username") ?: "screenconnect"
