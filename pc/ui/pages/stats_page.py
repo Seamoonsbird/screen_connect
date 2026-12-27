@@ -24,7 +24,7 @@ _DASH = "--"
 # mode key (models.Mode value) -> display text
 _MODES = {
     "closed": "关闭",
-    "phone_mirror": "手机镜像",
+    "phone_mirror": "安卓镜像",
     "pc_mirror": "电脑镜像",
     "mirror": "电脑镜像",
     "extend": "拓展",
@@ -122,7 +122,7 @@ class StatsPage(QWidget):
         cl = QVBoxLayout(card)
         cl.setContentsMargins(16, 16, 16, 16)
         cl.setSpacing(10)
-        cl.addWidget(StrongBodyLabel("平板（接收侧）", card))
+        cl.addWidget(StrongBodyLabel("安卓设备（接收侧）", card))
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(24)

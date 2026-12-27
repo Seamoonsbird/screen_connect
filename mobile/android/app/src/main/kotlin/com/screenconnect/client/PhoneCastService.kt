@@ -180,7 +180,7 @@ class PhoneCastService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "ScreenConnect 手机投屏",
+                "ScreenConnect 安卓设备投屏",
                 NotificationManager.IMPORTANCE_LOW,
             )
             nm.createNotificationChannel(ch)

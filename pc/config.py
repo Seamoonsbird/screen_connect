@@ -18,9 +18,10 @@ class Settings:
     # ---- Dual streaming protocol (RDP / Moonlight) ----
     protocol: str = StreamProtocol.RDP.value      # "rdp" | "moonlight"
     codec: str = "hevc"                           # "hevc" | "h264" | "av1"
-    fps: int = 60
-    bitrate_kbps: int = 12000                     # 1000..80000 kbps
+    # 1. PC -> Android stream resolution tier & FPS (capped to min(android, setting, source))
     resolution_tier: str = "native"               # native | 360p | 540p | 720p | 1080p | 1440p | 2160p
+    fps: int = 60                                 # 15..120 FPS
+    bitrate_kbps: int = 12000                     # 1000..80000 kbps
     scale: float = 1.0                            # derived from resolution_tier + source screen
     preset: str = "fast"
 
@@ -40,32 +41,33 @@ class Settings:
     moonlight_password: str = "screenconnect123"
     moonlight_app_name: str = "Desktop"
 
-    # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
-    phone_mirror_source: str = "auto"             # "auto" | "scrcpy" | "android_cast" | "app_cast"
+    # 2. Android -> PC stream resolution tier & FPS (independent; main mirror caps at device res,
+    #    continuity child windows use the setting directly and may exceed physical device res!)
+    phone_mirror_source: str = "scrcpy"           # "scrcpy" | "android_cast"
     phone_mirror_resolution: str = "1080p"        # native | 360p | 540p | 720p | 1080p | 1440p | 2160p
     phone_mirror_bitrate_mbps: int = 8
-    phone_mirror_max_fps: int = 60
-    phone_mirror_max_size: int = 1920
+    phone_mirror_max_fps: int = 60                # 15..120 FPS
     phone_mirror_always_on_top: bool = True
 
-    # ---- Single-App Continuity (Android Virtual Display via scrcpy new_display) ----
-    app_cast_package: str = ""                    # target package (empty = virtual desktop launcher)
-    app_cast_label: str = ""                      # display name for UI
-    app_cast_tablet_mode: bool = False            # independent toggle: custom aspect / tablet sw600dp
-    app_cast_resolution: str = "1080p"            # 360p | 540p | 720p | 1080p | 1440p | 2160p
-    app_cast_aspect: str = "16:9"                 # 16:9 | 16:10 | 4:3 | 9:16
+    # ---- Single-App Continuity options (launched from top bar '↗ 新窗口打开') ----
+    app_cast_tablet_mode: bool = False            # independent toggle: tablet sw600dp layout
     app_cast_force_relaunch: bool = True          # '+' prefix so app adopts new display density/orientation
 
     # ---- Share Mode & IME settings ----
     ime_mode: str = ImeMode.ANDROID.value         # "android" | "windows"
+    android_prev_ime: str = ""                    # remembered 3rd-party Android IME ID for auto-restore
     share_window_fps: int = 24                    # FPS for floating Windows app overlays in share mode
     share_window_quality: int = 75                # JPEG quality for floating overlays
 
-    # ---- Connection & Virtual Display ----
+    # 3. Virtual Display (Parsec VDD) resolution tier, refresh rate & Windows DPI scale (independent)
     auto_reconnect: bool = True
     tablet_ip: str = ""
     tablet_port: int = 8765
-    extend_resolution: str = "1080p"              # 720p | 1080p | 1440p | 2160p (safe VDD fallback)
+    vdd_resolution: str = "1080p"                 # 720p | 1080p | 1440p | 2160p
+    vdd_fps: int = 60                             # 24..240 Hz
+    pc_to_android_dpi: int = 0                    # 0 = Auto, or 100/125/150/175/200/225/250 (%)
+    # Backward-compatible aliases kept synced with vdd_resolution/vdd_fps
+    extend_resolution: str = "1080p"
     extend_w: int = 1920
     extend_h: int = 1080
     extend_hz: int = 60
@@ -78,6 +80,11 @@ class Settings:
             "fps": self.fps,
             "bitrateKbps": self.bitrate_kbps,
             "resolutionTier": self.resolution_tier,
+            "vddResolution": self.vdd_resolution,
+            "vddFps": self.vdd_fps,
+            "pcToAndroidDpi": self.pc_to_android_dpi,
+            "androidToPcResolution": self.phone_mirror_resolution,
+            "androidToPcFps": self.phone_mirror_max_fps,
             "scale": self.scale,
             "rdpPort": 3389 if self.rdp_backend == RdpBackend.WINDOWS_RDP.value else self.rdp_port,
             "rdpBackend": self.rdp_backend,
@@ -96,6 +103,11 @@ class Settings:
             "fps": ("fps", int),
             "bitrateKbps": ("bitrate_kbps", int),
             "resolutionTier": ("resolution_tier", str),
+            "vddResolution": ("vdd_resolution", str),
+            "vddFps": ("vdd_fps", int),
+            "pcToAndroidDpi": ("pc_to_android_dpi", int),
+            "androidToPcResolution": ("phone_mirror_resolution", str),
+            "androidToPcFps": ("phone_mirror_max_fps", int),
             "scale": ("scale", float),
             "imeMode": ("ime_mode", str),
             "rdpBackend": ("rdp_backend", str),
@@ -111,11 +123,15 @@ class Settings:
                 except (TypeError, ValueError):
                     pass
         if changed:
+            self.extend_resolution = self.vdd_resolution
+            self.extend_hz = self.vdd_fps
             self.save()
         return changed
 
     def save(self, path: Path = SETTINGS_PATH) -> None:
         try:
+            self.extend_resolution = self.vdd_resolution
+            self.extend_hz = self.vdd_fps
             path.write_text(
                 json.dumps(asdict(self), indent=2, ensure_ascii=False),
                 encoding="utf-8",
@@ -133,6 +149,15 @@ class Settings:
             for k, v in raw.items():
                 if hasattr(s, k):
                     setattr(s, k, v)
+            # Migrate legacy extend_resolution / extend_hz -> vdd_resolution / vdd_fps
+            if "vdd_resolution" not in raw and raw.get("extend_resolution"):
+                s.vdd_resolution = str(raw["extend_resolution"])
+            if "vdd_fps" not in raw and raw.get("extend_hz"):
+                s.vdd_fps = int(raw["extend_hz"])
+            if s.phone_mirror_source not in ("scrcpy", "android_cast"):
+                s.phone_mirror_source = "scrcpy"
+            s.extend_resolution = s.vdd_resolution
+            s.extend_hz = s.vdd_fps
         except Exception as exc:
             log.warning("Failed to load settings (%s); using defaults", exc)
         return s

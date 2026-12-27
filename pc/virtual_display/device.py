@@ -24,6 +24,7 @@ Notes
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import logging
 import time
 from dataclasses import dataclass
@@ -568,3 +569,168 @@ def rotate_display(device_name: str, orientation: int,
             user32.ChangeDisplaySettingsExW(device_name, ctypes.byref(dm2),
                                             None, CDS_UPDATEREGISTRY, None)
     return True
+
+
+# ---- Windows per-monitor DPI scaling (CCD DisplayConfigSetDeviceInfo) -------
+_QDC_ONLY_ACTIVE_PATHS = 0x00000002
+_DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
+_DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE = -3
+_DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE = -4
+_WIN_DPI_STEPS = (100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500)
+
+
+class _LUID(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _DISPLAYCONFIG_DEVICE_INFO_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int32),
+        ("size", wintypes.UINT),
+        ("adapterId", _LUID),
+        ("id", wintypes.UINT),
+    ]
+
+
+class _DISPLAYCONFIG_SOURCE_DEVICE_NAME(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("viewGdiDeviceName", ctypes.c_wchar * 32),
+    ]
+
+
+class _DISPLAYCONFIG_GET_DPI_SCALE(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("minScaleRel", ctypes.c_int32),
+        ("curScaleRel", ctypes.c_int32),
+        ("maxScaleRel", ctypes.c_int32),
+    ]
+
+
+class _DISPLAYCONFIG_SET_DPI_SCALE(ctypes.Structure):
+    _fields_ = [
+        ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+        ("scaleRel", ctypes.c_int32),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_SOURCE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", wintypes.UINT),
+        ("modeInfoIdx", wintypes.UINT),
+        ("statusFlags", wintypes.UINT),
+    ]
+
+
+class _DISPLAYCONFIG_RATIONAL(ctypes.Structure):
+    _fields_ = [("Numerator", wintypes.UINT), ("Denominator", wintypes.UINT)]
+
+
+class _DISPLAYCONFIG_PATH_TARGET_INFO(ctypes.Structure):
+    _fields_ = [
+        ("adapterId", _LUID),
+        ("id", wintypes.UINT),
+        ("modeInfoIdx", wintypes.UINT),
+        ("outputTechnology", wintypes.UINT),
+        ("rotation", wintypes.UINT),
+        ("scaling", wintypes.UINT),
+        ("refreshRate", _DISPLAYCONFIG_RATIONAL),
+        ("scanLineOrdering", wintypes.UINT),
+        ("targetAvailable", wintypes.BOOL),
+        ("statusFlags", wintypes.UINT),
+    ]
+
+
+class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+    _fields_ = [
+        ("sourceInfo", _DISPLAYCONFIG_PATH_SOURCE_INFO),
+        ("targetInfo", _DISPLAYCONFIG_PATH_TARGET_INFO),
+        ("flags", wintypes.UINT),
+    ]
+
+
+def set_display_dpi_scale(device_name: str, dpi_percent: int) -> bool:
+    """Set Windows per-monitor DPI scaling for `device_name` (e.g. `\\\\.\\DISPLAY2`).
+
+    `dpi_percent`: `0` resets to Windows recommended (auto) DPI; otherwise nearest
+    supported step in `[100, 125, 150, 175, 200, 225, 250, 300]`.
+    """
+    if not device_name:
+        return False
+    try:
+        num_paths = wintypes.UINT(0)
+        num_modes = wintypes.UINT(0)
+        if user32.GetDisplayConfigBufferSizes(
+            _QDC_ONLY_ACTIVE_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != 0:
+            return False
+        if num_paths.value == 0:
+            return False
+        paths = (_DISPLAYCONFIG_PATH_INFO * num_paths.value)()
+        # DISPLAYCONFIG_MODE_INFO is 64 bytes each
+        modes = (ctypes.c_ubyte * (64 * max(1, num_modes.value)))()
+        if user32.QueryDisplayConfig(
+            _QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(num_paths),
+            paths,
+            ctypes.byref(num_modes),
+            modes,
+            None,
+        ) != 0:
+            return False
+
+        target_source = None
+        for i in range(num_paths.value):
+            src = paths[i].sourceInfo
+            name_req = _DISPLAYCONFIG_SOURCE_DEVICE_NAME()
+            name_req.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            name_req.header.size = ctypes.sizeof(name_req)
+            name_req.header.adapterId = src.adapterId
+            name_req.header.id = src.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(name_req)) == 0:
+                if name_req.viewGdiDeviceName.upper() == device_name.upper():
+                    target_source = src
+                    break
+        if target_source is None:
+            return False
+
+        get_req = _DISPLAYCONFIG_GET_DPI_SCALE()
+        get_req.header.type = _DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE
+        get_req.header.size = ctypes.sizeof(get_req)
+        get_req.header.adapterId = target_source.adapterId
+        get_req.header.id = target_source.id
+        if user32.DisplayConfigGetDeviceInfo(ctypes.byref(get_req)) != 0:
+            return False
+
+        if dpi_percent <= 0:
+            rel = 0  # Windows recommended automatic DPI
+        else:
+            # minScaleRel is always (0 - recommendedIdx) since step 0 == 100%
+            rec_idx = max(0, -int(get_req.minScaleRel))
+            target_idx = min(
+                range(len(_WIN_DPI_STEPS)),
+                key=lambda k: abs(_WIN_DPI_STEPS[k] - int(dpi_percent)),
+            )
+            rel = target_idx - rec_idx
+            rel = max(int(get_req.minScaleRel), min(int(get_req.maxScaleRel), rel))
+
+        set_req = _DISPLAYCONFIG_SET_DPI_SCALE()
+        set_req.header.type = _DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE
+        set_req.header.size = ctypes.sizeof(set_req)
+        set_req.header.adapterId = target_source.adapterId
+        set_req.header.id = target_source.id
+        set_req.scaleRel = rel
+        res = user32.DisplayConfigSetDeviceInfo(ctypes.byref(set_req))
+        ok = res == 0
+        if ok:
+            log.info("Display %s DPI scale set -> %s%% (rel=%d)",
+                     device_name, "auto" if dpi_percent <= 0 else dpi_percent, rel)
+        else:
+            log.warning("DisplayConfigSetDeviceInfo(DPI=%s) on %s returned %d",
+                        dpi_percent, device_name, res)
+        return ok
+    except Exception as exc:
+        log.debug("set_display_dpi_scale(%s, %s) skipped: %s", device_name, dpi_percent, exc)
+        return False

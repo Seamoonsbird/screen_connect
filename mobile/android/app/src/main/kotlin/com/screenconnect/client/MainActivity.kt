@@ -564,6 +564,11 @@ class MainActivity : FlutterActivity() {
         return super.dispatchTouchEvent(ev)
     }
 
+    override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
+        PenStylusPlugin.onGenericMotionEvent(ev, penSink)
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         OrientationMonitor.dispatchIfChanged()

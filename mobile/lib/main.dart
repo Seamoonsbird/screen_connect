@@ -88,15 +88,23 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   String streamStage = '';
   String? moonlightPin;
 
-  // Streaming parameters synced bidirectionally with PC
+  // Streaming parameters synced bidirectionally with PC (3 clean adaptive groups + DPI)
   String protocol = 'rdp'; // 'rdp' | 'moonlight'
   String codec = 'hevc';
+  // Group 1: Virtual display (independent) + Windows DPI scaling
+  String vddResolution = '1080p';
+  int vddFps = 60;
+  int pcToAndroidDpi = 0; // 0 = auto, or 100..250
+  // Group 2: PC -> Android stream (capped by min(android, tier, source/VDD))
   int fps = 60;
   int bitrateKbps = 12000;
   String resolutionTier = 'native'; // native | 360p | 540p | 720p | 1080p | 1440p | 2160p
   double scale = 1.0;
+  // Group 3: Android -> PC stream (independent; continuity may exceed physical screen)
+  String androidToPcResolution = '1080p';
+  int androidToPcFps = 60;
   String imeMode = 'android';
-  String phoneMirrorSource = 'auto'; // 'auto' | 'scrcpy' | 'android_cast'
+  String phoneMirrorSource = 'scrcpy'; // 'scrcpy' | 'android_cast'
   bool phoneCastRunning = false;
   int rdpPort = 3390;
   int moonlightHttpPort = 47989;
@@ -129,11 +137,17 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     _streamsBound = true;
     InputBridge.bindNativeLogs();
 
-    // 1. Stylus / touch -> PC Windows Ink (PC Mirror & Extend modes)
+    // 1. Stylus / touch / mouse wheel -> PC Windows Ink & wheel (PC Mirror & Extend modes)
     InputBridge.bindPenStream((json) {
       if (connected && isStreamingMode) {
         final data = jsonDecode(json) as Map<String, dynamic>;
-        ws.sendJson({'t': 'input', 'events': data['events']});
+        if (data['wheel'] != null) {
+          ws.sendJson({'t': 'wheel', 'dy': data['wheel']});
+          return;
+        }
+        if (data['events'] != null) {
+          ws.sendJson({'t': 'input', 'events': data['events']});
+        }
       }
     });
 
@@ -477,6 +491,21 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (data['resolutionTier'] is String) {
       resolutionTier = data['resolutionTier'] as String;
     }
+    if (data['vddResolution'] is String) {
+      vddResolution = data['vddResolution'] as String;
+    }
+    if (data['vddFps'] is num) {
+      vddFps = (data['vddFps'] as num).toInt();
+    }
+    if (data['pcToAndroidDpi'] is num) {
+      pcToAndroidDpi = (data['pcToAndroidDpi'] as num).toInt();
+    }
+    if (data['androidToPcResolution'] is String) {
+      androidToPcResolution = data['androidToPcResolution'] as String;
+    }
+    if (data['androidToPcFps'] is num) {
+      androidToPcFps = (data['androidToPcFps'] as num).toInt();
+    }
     if (data['scale'] is num) scale = (data['scale'] as num).toDouble();
     if (data['imeMode'] is String) {
       final nextIme = data['imeMode'] as String;
@@ -496,7 +525,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       }
     }
     if (data['phoneMirrorSource'] is String) {
-      phoneMirrorSource = data['phoneMirrorSource'] as String;
+      final src = data['phoneMirrorSource'] as String;
+      phoneMirrorSource = src == 'android_cast' ? 'android_cast' : 'scrcpy';
     }
     if (data['rdpPort'] is num) rdpPort = (data['rdpPort'] as num).toInt();
     if (data['moonlightHttpPort'] is num) {
@@ -616,6 +646,11 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     int? newFps,
     int? newBitrateKbps,
     String? newResolutionTier,
+    String? newVddResolution,
+    int? newVddFps,
+    int? newPcToAndroidDpi,
+    String? newAndroidToPcResolution,
+    int? newAndroidToPcFps,
     double? newScale,
     String? newImeMode,
     String? newPhoneMirrorSource,
@@ -625,9 +660,19 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (newFps != null) fps = newFps;
     if (newBitrateKbps != null) bitrateKbps = newBitrateKbps;
     if (newResolutionTier != null) resolutionTier = newResolutionTier;
+    if (newVddResolution != null) vddResolution = newVddResolution;
+    if (newVddFps != null) vddFps = newVddFps;
+    if (newPcToAndroidDpi != null) pcToAndroidDpi = newPcToAndroidDpi;
+    if (newAndroidToPcResolution != null) {
+      androidToPcResolution = newAndroidToPcResolution;
+    }
+    if (newAndroidToPcFps != null) androidToPcFps = newAndroidToPcFps;
     if (newScale != null) scale = newScale;
     if (newImeMode != null) imeMode = newImeMode;
-    if (newPhoneMirrorSource != null) phoneMirrorSource = newPhoneMirrorSource;
+    if (newPhoneMirrorSource != null) {
+      phoneMirrorSource =
+          newPhoneMirrorSource == 'android_cast' ? 'android_cast' : 'scrcpy';
+    }
     notifyListeners();
     if (connected) {
       await ws.sendJson({
@@ -637,6 +682,11 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         'fps': fps,
         'bitrateKbps': bitrateKbps,
         'resolutionTier': resolutionTier,
+        'vddResolution': vddResolution,
+        'vddFps': vddFps,
+        'pcToAndroidDpi': pcToAndroidDpi,
+        'androidToPcResolution': androidToPcResolution,
+        'androidToPcFps': androidToPcFps,
         'scale': scale,
         'imeMode': imeMode,
         'phoneMirrorSource': phoneMirrorSource,

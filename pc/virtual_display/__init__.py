@@ -10,8 +10,9 @@ Provides:
 CLI: python -m virtual_display install|info|smoke|create|remove|presets
 """
 
+from .device import set_display_dpi_scale
 from .manager import VirtualDisplaySession
 
 __version__ = "0.2.0"
 
-__all__ = ["VirtualDisplaySession"]
+__all__ = ["VirtualDisplaySession", "set_display_dpi_scale"]

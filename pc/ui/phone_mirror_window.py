@@ -1,11 +1,21 @@
-"""Phone Mirror Window (手机镜像): displays Android screen inside a PySide6
-window with Always-On-Top (置顶) toggle, source switcher supporting BOTH
-scrcpy (ADB full-screen) AND Android Native Cast (MediaProjection single-app
-or full-screen wireless sharing), and permanent bottom Android 3-button
-navigation bar (Back / Home / Recents).
+"""Frameless Android Mirror & App Continuity Window (`PhoneMirrorWindow`).
+
+Features:
+  - Sleek frameless window with native drag-to-move title bar, double-click
+    maximize/restore, and 8-edge/corner system resize handles.
+  - Top toolbar layout (left -> right):
+      [App / Device Name  W×H@Hz]  <stretch>  [↗ 新窗口打开 (scrcpy main only)] | [📌] [─] [□] [⛶] [✕]
+    (Last 5 window buttons are icon-only with tooltips; Pin toggles via Win32
+    SetWindowPos HWND_TOPMOST without ever hiding/closing the window!)
+  - Bottom Android navigation bar (icon-only):
+      - Main mirror window: Back (◁) / Home (○) / Recents (▢)
+      - Child App Continuity window: Back (◁) only (Home & Recents hidden)
+  - Supports BOTH `scrcpy` (ADB) AND Android Native Cast (MediaProjection),
+    with full mouse wheel, touch, keyboard, and in-frame lockscreen hint overlay.
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import queue
 import threading
@@ -13,9 +23,19 @@ import time
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import Qt, QRect, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QImage, QKeyEvent, QMouseEvent, QPainter, QWheelEvent
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -37,6 +57,16 @@ from streaming.scrcpy_host import (
 )
 
 log = logging.getLogger("screenconnect.ui.phone_mirror")
+
+_user32 = ctypes.windll.user32
+_HWND_TOPMOST = ctypes.c_void_p(-1)
+_HWND_NOTOPMOST = ctypes.c_void_p(-2)
+_SWP_NOMOVE = 0x0002
+_SWP_NOSIZE = 0x0001
+_SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
+
+_RESIZE_MARGIN = 6
 
 # Qt key -> Android KeyEvent keycode for common non-printable keys
 _QT_TO_AKEYCODE: dict[int, int] = {
@@ -89,7 +119,6 @@ class _AndroidCastDecoder:
         try:
             self._queue.put_nowait((flags, w, h, payload))
         except queue.Full:
-            # Drop oldest non-keyframe to stay low-latency
             try:
                 self._queue.get_nowait()
             except queue.Empty:
@@ -137,7 +166,7 @@ class _AndroidCastDecoder:
 
 
 class _PhoneCanvas(QWidget):
-    """Aspect-ratio-preserving Android video surface with touch/mouse/key forwarding."""
+    """Aspect-ratio-preserving Android video surface with touch/mouse/wheel/key forwarding."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -148,7 +177,7 @@ class _PhoneCanvas(QWidget):
         self._scrcpy: ScrcpyHost | None = None
         self._ws_sender: Callable[[dict], None] | None = None
         self._on_input: Callable[[str], None] | None = None
-        self._placeholder = "正在连接安卓手机画面…"
+        self._placeholder = "正在连接安卓设备画面…"
         self._lock_overlay_text: str = ""
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -177,7 +206,7 @@ class _PhoneCanvas(QWidget):
         self._image = image
         self.update()
 
-    def clear_image(self, placeholder: str = "正在连接安卓手机画面…") -> None:
+    def clear_image(self, placeholder: str = "正在连接安卓设备画面…") -> None:
         self._image = None
         self._placeholder = placeholder
         self.update()
@@ -204,7 +233,6 @@ class _PhoneCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.drawImage(self._draw_rect, img)
         if self._lock_overlay_text:
-            from PySide6.QtGui import QColor, QFont
             p.fillRect(self.rect(), QColor(0, 0, 0, 175))
             font = QFont(p.font())
             font.setPointSize(11)
@@ -281,6 +309,9 @@ class _PhoneCanvas(QWidget):
             return
         dy = ev.angleDelta().y() / 120.0
         dx = ev.angleDelta().x() / 120.0
+        if dx == 0.0 and dy == 0.0:
+            return
+        ev.accept()
         if self._on_input:
             self._on_input("mouse")
         if self._scrcpy is not None:
@@ -289,6 +320,10 @@ class _PhoneCanvas(QWidget):
             self._ws_sender({"t": "vwheel", "x": norm[0], "y": norm[1], "dx": dx, "dy": dy})
 
     def keyPressEvent(self, ev: QKeyEvent) -> None:
+        win = self.window()
+        if ev.key() == Qt.Key.Key_Escape and isinstance(win, PhoneMirrorWindow) and win.isFullScreen():
+            win._toggle_fullscreen()
+            return
         if self._on_input:
             self._on_input("keyboard")
         if self._scrcpy is not None:
@@ -309,10 +344,49 @@ class _PhoneCanvas(QWidget):
                 self._ws_sender({"t": "vkey", "text": txt})
 
 
+class _DragTitleBar(QWidget):
+    """Frameless top title bar supporting drag-to-move and double-click maximize."""
+
+    double_clicked = Signal()
+
+    def __init__(self, host_window: QWidget, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._host = host_window
+        self._fallback_drag_offset: QPoint | None = None
+
+    def mousePressEvent(self, ev: QMouseEvent) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            wh = self._host.windowHandle()
+            if wh is not None and not self._host.isFullScreen():
+                if wh.startSystemMove():
+                    ev.accept()
+                    return
+            self._fallback_drag_offset = ev.globalPosition().toPoint() - self._host.frameGeometry().topLeft()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev: QMouseEvent) -> None:
+        if self._fallback_drag_offset is not None and (ev.buttons() & Qt.MouseButton.LeftButton):
+            self._host.move(ev.globalPosition().toPoint() - self._fallback_drag_offset)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev: QMouseEvent) -> None:
+        self._fallback_drag_offset = None
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev: QMouseEvent) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
+
 class PhoneMirrorWindow(QWidget):
-    """Floating always-on-top Android mirror window supporting BOTH scrcpy and
-    Android native MediaProjection (single-app / full-screen) with permanent
-    3-button Android nav bar."""
+    """Frameless always-on-top Android mirror & app continuity window."""
 
     _frame_ready = Signal(QImage)
     _meta_ready = Signal(str, int, int)
@@ -333,108 +407,179 @@ class PhoneMirrorWindow(QWidget):
         super().__init__(parent)
         self._is_child = is_child
         self.app_package: str = ""
+        self._display_label: str = "应用流转" if is_child else "安卓设备镜像"
+        self._target_fps: int = 60
         self._scrcpy: ScrcpyHost | None = None
         self._cast_decoder: _AndroidCastDecoder | None = None
         self._ws_sender: Callable[[dict], None] | None = None
         self._active_source: str = ""
         self._always_on_top = always_on_top
         self._last_video_size: tuple[int, int] = (0, 0)
-        self._top_bar_h = 38
-        self._nav_bar_h = 44
+        self._top_bar_h = 36
+        self._nav_bar_h = 40
         self._follow_window_aspect = False
         self._target_short_edge = 1080
         self._autofit_in_progress = False
         self._suppress_autofit_until = 0.0
         self._last_requested_vd_size: tuple[int, int] = (0, 0)
+        self._normal_geo: QRect | None = None
 
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
-        self._resize_timer.setInterval(280)
+        self._resize_timer.setInterval(260)
         self._resize_timer.timeout.connect(self._apply_window_aspect_to_vd)
 
-        self.setWindowTitle("ScreenConnect · 应用流转" if is_child else "ScreenConnect · 手机镜像")
+        flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
+        if always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setWindowTitle("ScreenConnect · 应用流转" if is_child else "ScreenConnect · 安卓设备镜像")
+        self.setMinimumSize(240, 260)
         self.resize(360, 760)
-        self._apply_topmost_flag(always_on_top, re_show=False)
+        self.setMouseTracking(True)
+        self.setObjectName("MirrorRoot")
+        self.setStyleSheet(
+            "QWidget#MirrorRoot { background-color: #111111; border: 1px solid #323232; }"
+        )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(1, 1, 1, 1)
         root.setSpacing(0)
 
-        # ---- top toolbar (title + optional "↗ 新窗口打开" + Always-On-Top pin button) ----
-        top_bar = QWidget(self)
-        top_bar.setFixedHeight(self._top_bar_h)
-        top_bar.setStyleSheet("background-color: #1e1e1e; color: #f0f0f0;")
-        tl = QHBoxLayout(top_bar)
-        tl.setContentsMargins(10, 4, 10, 4)
-        tl.setSpacing(6)
+        # ---- frameless top toolbar:
+        # Left: App/Device name + W×H@Hz
+        # Right: [↗ 新窗口打开 (scrcpy main only)] | [📌] [─] [□] [⛶] [✕] (5 icon-only buttons) ----
+        self._top_bar = _DragTitleBar(self, self)
+        self._top_bar.setFixedHeight(self._top_bar_h)
+        self._top_bar.setStyleSheet("background-color: #1b1b1b; color: #f0f0f0;")
+        self._top_bar.double_clicked.connect(self._toggle_maximize)
+        tl = QHBoxLayout(self._top_bar)
+        tl.setContentsMargins(10, 0, 4, 0)
+        tl.setSpacing(4)
 
-        self._title_lbl = QLabel("应用流转 · 连接中…" if is_child else "手机镜像 · 等待连接", top_bar)
-        self._title_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
+        self._title_lbl = QLabel(
+            "应用流转 · 连接中…" if is_child else "安卓设备镜像 · 等待连接",
+            self._top_bar,
+        )
+        self._title_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #eaeaea; background: transparent;")
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         tl.addWidget(self._title_lbl, 1)
 
-        self._new_win_btn = QPushButton("↗ 新窗口打开", top_bar)
-        self._new_win_btn.setToolTip("将手机当前前台应用放到独立虚拟屏新窗口（最多同时运行 3 个窗口，含主投屏）")
-        self._new_win_btn.setFixedHeight(26)
+        self._new_win_btn = QPushButton("↗ 新窗口打开", self._top_bar)
+        self._new_win_btn.setToolTip("将安卓设备当前前台应用放到独立虚拟屏新窗口（最多同时运行 3 个窗口，含主投屏）")
+        self._new_win_btn.setFixedHeight(24)
+        self._new_win_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._new_win_btn.setStyleSheet(
-            "QPushButton { background: #2d5a88; color: #fff; border-radius: 5px; padding: 0 8px; font-size: 11px; }"
-            "QPushButton:hover { background: #366da3; }"
-            "QPushButton:disabled { background: #3a3a3a; color: #888; }"
+            "QPushButton { background: #26598a; color: #fff; border: none; border-radius: 4px; padding: 0 8px; font-size: 11px; }"
+            "QPushButton:hover { background: #316ea8; }"
+            "QPushButton:disabled { background: #333; color: #777; }"
         )
         self._new_win_btn.clicked.connect(self.open_in_new_window.emit)
         self._new_win_btn.setVisible(False)
         tl.addWidget(self._new_win_btn)
 
-        self._pin_btn = QPushButton("📌 已置顶" if always_on_top else "置顶", top_bar)
+        self._split_line = QFrame(self._top_bar)
+        self._split_line.setFrameShape(QFrame.Shape.VLine)
+        self._split_line.setFixedSize(1, 16)
+        self._split_line.setStyleSheet("background-color: #3c3c3c; border: none; margin: 0 3px;")
+        self._split_line.setVisible(False)
+        tl.addWidget(self._split_line)
+
+        icon_btn_css = (
+            "QPushButton { background: transparent; color: #dcdcdc; border: none; "
+            "border-radius: 4px; font-size: 13px; padding: 0; }"
+            "QPushButton:hover { background: #303030; color: #ffffff; }"
+            "QPushButton:pressed { background: #3e3e3e; }"
+            "QPushButton:checked { background: #0078d4; color: #ffffff; }"
+        )
+        close_btn_css = (
+            "QPushButton { background: transparent; color: #dcdcdc; border: none; "
+            "border-radius: 4px; font-size: 13px; padding: 0; }"
+            "QPushButton:hover { background: #c42b1c; color: #ffffff; }"
+            "QPushButton:pressed { background: #a82014; }"
+        )
+
+        # 5 icon-only window control buttons in exact requested order:
+        # 置顶 | 最小化 | 最大化 | 全屏 | 关闭
+        self._pin_btn = QPushButton("📌", self._top_bar)
         self._pin_btn.setCheckable(True)
         self._pin_btn.setChecked(always_on_top)
-        self._pin_btn.setFixedHeight(26)
-        self._pin_btn.setStyleSheet(
-            "QPushButton { background: #333; color: #fff; border-radius: 5px; padding: 0 8px; font-size: 11px; }"
-            "QPushButton:checked { background: #0078d4; }"
-        )
+        self._pin_btn.setToolTip("取消置顶" if always_on_top else "窗口置顶")
         self._pin_btn.toggled.connect(self._on_pin_toggled)
-        tl.addWidget(self._pin_btn)
-        root.addWidget(top_bar)
+
+        self._min_btn = QPushButton("─", self._top_bar)
+        self._min_btn.setToolTip("最小化")
+        self._min_btn.clicked.connect(self.showMinimized)
+
+        self._max_btn = QPushButton("□", self._top_bar)
+        self._max_btn.setToolTip("最大化")
+        self._max_btn.clicked.connect(self._toggle_maximize)
+
+        self._fs_btn = QPushButton("⛶", self._top_bar)
+        self._fs_btn.setToolTip("全屏 (Esc 退出)")
+        self._fs_btn.clicked.connect(self._toggle_fullscreen)
+
+        self._close_btn = QPushButton("✕", self._top_bar)
+        self._close_btn.setToolTip("关闭")
+        self._close_btn.clicked.connect(self.close)
+
+        for btn in (self._pin_btn, self._min_btn, self._max_btn, self._fs_btn, self._close_btn):
+            btn.setFixedSize(28, 26)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(close_btn_css if btn is self._close_btn else icon_btn_css)
+            tl.addWidget(btn)
+
+        root.addWidget(self._top_bar)
 
         # ---- center video canvas ----
         self._canvas = _PhoneCanvas(self)
         self._canvas.set_input_callback(self.input_activity.emit)
         root.addWidget(self._canvas, 1)
 
-        # ---- bottom permanent Android 3-button navigation bar (icons only, no text) ----
-        nav_bar = QWidget(self)
-        nav_bar.setFixedHeight(self._nav_bar_h)
-        nav_bar.setStyleSheet("background-color: #181818; border-top: 1px solid #2c2c2c;")
-        nl = QHBoxLayout(nav_bar)
+        # ---- bottom Android navigation bar (icon-only; child continuity keeps Back ONLY!) ----
+        self._nav_bar = QWidget(self)
+        self._nav_bar.setFixedHeight(self._nav_bar_h)
+        self._nav_bar.setStyleSheet("background-color: #181818; border-top: 1px solid #2c2c2c;")
+        nl = QHBoxLayout(self._nav_bar)
         nl.setContentsMargins(20, 2, 20, 2)
         nl.setSpacing(28)
 
-        btn_style = (
+        nav_btn_style = (
             "QPushButton { background: transparent; color: #e8e8e8; "
             "font-size: 18px; font-weight: 600; border: none; border-radius: 8px; padding: 2px 18px; }"
             "QPushButton:hover { background: #2c2c2c; }"
             "QPushButton:pressed { background: #404040; }"
         )
-        self._btn_back = QPushButton("◁", nav_bar)
+        self._btn_back = QPushButton("◁", self._nav_bar)
         self._btn_back.setToolTip("返回")
-        self._btn_home = QPushButton("○", nav_bar)
+        self._btn_home = QPushButton("○", self._nav_bar)
         self._btn_home.setToolTip("主页")
-        self._btn_recents = QPushButton("▢", nav_bar)
+        self._btn_recents = QPushButton("▢", self._nav_bar)
         self._btn_recents.setToolTip("多任务")
         for btn in (self._btn_back, self._btn_home, self._btn_recents):
-            btn.setStyleSheet(btn_style)
+            btn.setStyleSheet(nav_btn_style)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._btn_back.clicked.connect(lambda: self._send_nav("back"))
         self._btn_home.clicked.connect(lambda: self._send_nav("home"))
         self._btn_recents.clicked.connect(lambda: self._send_nav("recents"))
 
+        # In App Continuity child windows, hide Home & Recents — keep ONLY Back!
+        if is_child:
+            self._btn_home.setVisible(False)
+            self._btn_recents.setVisible(False)
+
         nl.addStretch(1)
         nl.addWidget(self._btn_back)
-        nl.addWidget(self._btn_home)
-        nl.addWidget(self._btn_recents)
+        if not is_child:
+            nl.addWidget(self._btn_home)
+            nl.addWidget(self._btn_recents)
         nl.addStretch(1)
-        root.addWidget(nav_bar)
+        root.addWidget(self._nav_bar)
+
+        # Install event filter on canvas & nav_bar so 6px border hover/resize works smoothly
+        self._canvas.installEventFilter(self)
+        self._nav_bar.installEventFilter(self)
 
         # Thread-safe signal wiring
         self._frame_ready.connect(self._canvas.update_image)
@@ -445,6 +590,130 @@ class PhoneMirrorWindow(QWidget):
     def active_source(self) -> str:
         return self._active_source
 
+    # ---- frameless edge/corner resize support -------------------------------
+    def _edges_at(self, pos: QPoint) -> Qt.Edge:
+        if self.isMaximized() or self.isFullScreen():
+            return Qt.Edge(0)
+        m = _RESIZE_MARGIN
+        edges = Qt.Edge(0)
+        if pos.x() <= m:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - m:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= m:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - m:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _update_resize_cursor(self, edges: Qt.Edge) -> None:
+        if edges in (
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+        ):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif edges in (
+            Qt.Edge.RightEdge | Qt.Edge.TopEdge,
+            Qt.Edge.LeftEdge | Qt.Edge.BottomEdge,
+        ):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.unsetCursor()
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.MouseMove:
+            pt = self.mapFromGlobal(event.globalPosition().toPoint())
+            self._update_resize_cursor(self._edges_at(pt))
+        elif event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            pt = self.mapFromGlobal(event.globalPosition().toPoint())
+            edges = self._edges_at(pt)
+            if edges != Qt.Edge(0):
+                wh = self.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    return True
+        return super().eventFilter(watched, event)
+
+    def mouseMoveEvent(self, ev: QMouseEvent) -> None:
+        self._update_resize_cursor(self._edges_at(ev.position().toPoint()))
+        super().mouseMoveEvent(ev)
+
+    def mousePressEvent(self, ev: QMouseEvent) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            edges = self._edges_at(ev.position().toPoint())
+            if edges != Qt.Edge(0):
+                wh = self.windowHandle()
+                if wh is not None and wh.startSystemResize(edges):
+                    ev.accept()
+                    return
+        super().mousePressEvent(ev)
+
+    # ---- window controls (Pin / Minimize / Maximize / Fullscreen) -----------
+    def _toggle_maximize(self) -> None:
+        if self.isFullScreen():
+            self._toggle_fullscreen()
+            return
+        if self.isMaximized():
+            self.showNormal()
+            self._max_btn.setText("□")
+            self._max_btn.setToolTip("最大化")
+        else:
+            self._normal_geo = self.geometry()
+            self.showMaximized()
+            self._max_btn.setText("❐")
+            self._max_btn.setToolTip("还原")
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+            if self._normal_geo is not None:
+                self.setGeometry(self._normal_geo)
+            self._fs_btn.setToolTip("全屏 (Esc 退出)")
+            self._apply_topmost_win32(self._always_on_top)
+        else:
+            if not self.isMaximized():
+                self._normal_geo = self.geometry()
+            self.showFullScreen()
+            self._fs_btn.setToolTip("退出全屏 (Esc)")
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._always_on_top = checked
+        self._pin_btn.blockSignals(True)
+        self._pin_btn.setChecked(checked)
+        self._pin_btn.blockSignals(False)
+        self._pin_btn.setToolTip("取消置顶" if checked else "窗口置顶")
+        self._apply_topmost_win32(checked)
+
+    def _apply_topmost_win32(self, on_top: bool) -> None:
+        """Toggle Always-On-Top via Win32 SetWindowPos (NEVER hides/closes the window!)."""
+        hwnd = int(self.winId() or 0)
+        if hwnd:
+            try:
+                insert_after = _HWND_TOPMOST if on_top else _HWND_NOTOPMOST
+                _user32.SetWindowPos(
+                    ctypes.c_void_p(hwnd),
+                    insert_after,
+                    0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+                )
+                return
+            except Exception as exc:
+                log.debug("SetWindowPos topmost failed: %s", exc)
+        # Safe Qt fallback remembering visibility BEFORE setWindowFlags
+        was_visible = self.isVisible()
+        flags = self.windowFlags()
+        if on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        if was_visible:
+            self.show()
+
+    # ---- navigation & stream lifecycle --------------------------------------
     def _send_nav(self, action: str) -> None:
         if self._scrcpy is not None:
             if action == "back":
@@ -457,7 +726,16 @@ class PhoneMirrorWindow(QWidget):
             self._ws_sender({"t": "vnav", "action": action})
 
     def _update_source_buttons(self) -> None:
-        self._new_win_btn.setVisible((not self._is_child) and self._active_source == "scrcpy")
+        show_new_win = (not self._is_child) and self._active_source == "scrcpy"
+        self._new_win_btn.setVisible(show_new_win)
+        self._split_line.setVisible(show_new_win)
+
+    def _refresh_title_text(self) -> None:
+        w, h = self._last_video_size
+        if w > 0 and h > 0:
+            self._title_lbl.setText(f"{self._display_label}  {w}×{h}@{self._target_fps}Hz")
+        else:
+            self._title_lbl.setText(f"{self._display_label} · 连接中…")
 
     def set_new_window_busy(self, busy: bool) -> None:
         self._new_win_btn.setEnabled(not busy)
@@ -489,21 +767,24 @@ class PhoneMirrorWindow(QWidget):
         self.stop_mirror()
         self._active_source = source_tag
         self.app_package = app_package.strip()
+        self._target_fps = max(10, min(120, int(max_fps)))
         self._follow_window_aspect = bool(follow_window_aspect and new_display)
         self._target_short_edge = max(360, min(2160, int(target_short_edge)))
         self._last_requested_vd_size = (0, 0)
         self._update_source_buttons()
         if source_tag == "app_cast":
-            label = app_title or app_package or "虚拟桌面"
+            label = app_title or app_package or "应用流转"
+            self._display_label = label
             self.setWindowTitle(f"ScreenConnect · 应用流转 · {label}")
-            self._title_lbl.setText(f"应用流转 · {label} · 连接中…")
+            self._refresh_title_text()
             self._canvas.set_placeholder(
-                f"正在手机独立虚拟屏启动「{label}」…\n\n"
-                "提示：此窗口不受手机陀螺仪控制，拖动窗口边缘即可实时改变比例与横竖屏布局"
+                f"正在安卓设备独立虚拟屏启动「{label}」…\n\n"
+                "提示：此窗口不受安卓设备陀螺仪控制，拖动窗口边缘即可实时改变比例与横竖屏布局"
             )
         else:
+            self._display_label = "安卓设备"
             self._title_lbl.setText(f"scrcpy · 连接 {serial}…")
-            self._canvas.set_placeholder("正在通过 ADB scrcpy 连接安卓手机画面…")
+            self._canvas.set_placeholder("正在通过 ADB scrcpy 连接安卓设备画面…")
         host = ScrcpyHost(
             serial=serial,
             on_frame=self._on_frame_bg,
@@ -525,29 +806,20 @@ class PhoneMirrorWindow(QWidget):
         self._canvas.set_ws_sender(None)
         host.start()
         self.show()
+        self._apply_topmost_win32(self._always_on_top)
         self.raise_()
         self.activateWindow()
 
-    def launch_app_on_active_vd(self, package: str, label: str = "", force_restart: bool = True) -> bool:
-        """Switch the running app inside an active App Continuity virtual display."""
-        if self._scrcpy is None or self._active_source != "app_cast":
-            return False
-        self._scrcpy.send_start_app(package, force_restart=force_restart)
-        if label:
-            self._scrcpy.device_name = label
-            w, h = self._last_video_size
-            suffix = f" · {w}×{h}" if w > 0 and h > 0 else ""
-            self._title_lbl.setText(f"应用流转 · {label}{suffix}")
-        return True
-
-    def start_android_cast(self, send_json: Callable[[dict], None]) -> None:
+    def start_android_cast(self, send_json: Callable[[dict], None], max_fps: int = 60) -> None:
         self.stop_mirror()
         self._active_source = "android_cast"
+        self._target_fps = max(10, min(120, int(max_fps)))
+        self._display_label = "原生投屏"
         self._ws_sender = send_json
         self._update_source_buttons()
-        self._title_lbl.setText("原生投屏 · 等待手机端选择应用或屏幕…")
+        self._title_lbl.setText("原生投屏 · 等待安卓设备选择应用或屏幕…")
         self._canvas.set_placeholder(
-            "请在安卓手机弹窗中选择「共享单个应用」或「共享整个屏幕」…\n\n"
+            "请在安卓设备弹窗中选择「共享单个应用」或「共享整个屏幕」…\n\n"
             "提示：可在主界面「设备连接」页随时切换 scrcpy / 安卓应用投屏"
         )
         self._canvas.set_scrcpy(None)
@@ -557,6 +829,7 @@ class PhoneMirrorWindow(QWidget):
             on_meta=lambda name, w, h: self._meta_ready.emit(name, w, h),
         )
         self.show()
+        self._apply_topmost_win32(self._always_on_top)
         self.raise_()
         self.activateWindow()
 
@@ -572,24 +845,24 @@ class PhoneMirrorWindow(QWidget):
         if st == "started":
             w, h = int(data.get("w", 0)), int(data.get("h", 0))
             if w > 0 and h > 0:
-                self._title_lbl.setText(f"原生投屏 · {w}×{h}")
+                self._last_video_size = (w, h)
+                self._refresh_title_text()
         elif st == "denied":
             self._title_lbl.setText("原生投屏已取消")
-            self._canvas.clear_image("手机端取消了屏幕/应用共享授权\n\n可点击顶部「选应用投屏」重试，或切换到「scrcpy」")
+            self._canvas.clear_image("安卓设备端取消了屏幕/应用共享授权\n\n可重新切回「安卓应用投屏」重试，或切换到「scrcpy」")
         elif st == "stopped":
             self._title_lbl.setText("原生投屏已停止")
-            self._canvas.clear_image("安卓原生投屏已停止\n\n点击顶部「选应用投屏」可重新选择应用")
+            self._canvas.clear_image("安卓原生投屏已停止")
         elif st == "error":
             msg = str(data.get("msg", "投屏启动失败"))
             self._title_lbl.setText(f"原生投屏错误：{msg[:40]}")
 
     def set_device_lock_state(self, locked: bool, screen_on: bool = True) -> None:
-        """Display an in-frame hint inside the stream canvas when the phone is locked/screen-off
-        (no popup dialog!). Automatically clears as soon as the phone is unlocked."""
+        """Display an in-frame hint inside the stream canvas when the Android device is locked/screen-off."""
         if not screen_on:
-            self._canvas.set_lock_overlay("🔒 手机已息屏\n请在手机上亮屏并解锁以恢复画面")
+            self._canvas.set_lock_overlay("🔒 安卓设备已息屏\n请在安卓设备上亮屏并解锁以恢复画面")
         elif locked:
-            self._canvas.set_lock_overlay("🔒 手机已锁屏\n请在手机上解锁以恢复画面")
+            self._canvas.set_lock_overlay("🔒 安卓设备已锁屏\n请在安卓设备上解锁以恢复画面")
         else:
             self._canvas.set_lock_overlay("")
 
@@ -612,12 +885,8 @@ class PhoneMirrorWindow(QWidget):
         self._canvas.clear_image()
 
     def _on_frame_bg(self, rgb: np.ndarray, w: int, h: int) -> None:
-        """Convert a decoded RGB888 numpy frame on a worker thread to a Qt-safe QImage."""
         if w <= 0 or h <= 0 or rgb is None or rgb.size == 0:
             return
-        # Ensure C-contiguous buffer! FFmpeg pads linesize to 32-byte alignment
-        # (e.g. 858*3=2574 -> stride 2592), which causes PySide6 QImage(rgb.data)
-        # to raise BufferError: underlying buffer is not C-contiguous!
         rgb_c = np.ascontiguousarray(rgb)
         qimg = QImage(
             rgb_c.data, w, h, int(rgb_c.strides[0]), QImage.Format.Format_RGB888
@@ -625,8 +894,7 @@ class PhoneMirrorWindow(QWidget):
         self._frame_ready.emit(qimg)
 
     def _fit_window_to_video(self, vw: int, vh: int) -> None:
-        """Resize window to exact phone aspect ratio (+ top/nav chrome) so there are zero black bars."""
-        if vw <= 0 or vh <= 0:
+        if vw <= 0 or vh <= 0 or self.isMaximized() or self.isFullScreen():
             return
         screen = self.screen() or QGuiApplication.primaryScreen()
         if screen is not None:
@@ -634,15 +902,15 @@ class PhoneMirrorWindow(QWidget):
             avail_w, avail_h = geo.width(), geo.height()
         else:
             avail_w, avail_h = 1920, 1040
-        chrome_h = self._top_bar_h + self._nav_bar_h
+        chrome_h = self._top_bar_h + self._nav_bar_h + 2
         max_canvas_h = max(320, int(avail_h * 0.84) - chrome_h)
         max_canvas_w = max(240, int(avail_w * (0.45 if vh >= vw else 0.72)))
         scale = min(max_canvas_w / vw, max_canvas_h / vh, 1.0)
-        canvas_w = max(220, int(round(vw * scale)))
+        canvas_w = max(240, int(round(vw * scale)))
         canvas_h = max(220, int(round(vh * scale)))
         self._autofit_in_progress = True
         try:
-            self.resize(canvas_w, canvas_h + chrome_h)
+            self.resize(canvas_w + 2, canvas_h + chrome_h)
         finally:
             self._autofit_in_progress = False
 
@@ -658,8 +926,6 @@ class PhoneMirrorWindow(QWidget):
             self._resize_timer.start()
 
     def _apply_window_aspect_to_vd(self) -> None:
-        """Resize Android Virtual Display live to match the PC window's dragged/maximized
-        aspect ratio, anchored to the selected resolution tier's short edge."""
         if not self._follow_window_aspect or self._scrcpy is None or self.isMinimized():
             return
         cw = max(120, self._canvas.width())
@@ -671,8 +937,7 @@ class PhoneMirrorWindow(QWidget):
         else:
             tw = short_edge
             th = int(round(short_edge * (ch / cw)))
-        # Keep both edges within hardware H.264 encoder limits (max 2560, multiples of 8)
-        max_edge = 2560
+        max_edge = 3840
         if max(tw, th) > max_edge:
             ratio = max_edge / max(tw, th)
             tw = int(round(tw * ratio))
@@ -682,40 +947,20 @@ class PhoneMirrorWindow(QWidget):
         if (tw, th) == self._last_requested_vd_size or (tw, th) == self._last_video_size:
             return
         self._last_requested_vd_size = (tw, th)
-        # Prevent incoming session meta from snapping the user's dragged/maximized window back!
         self._suppress_autofit_until = time.monotonic() + 2.5
         self._scrcpy.send_resize_display(tw, th)
 
     def _on_meta_ui(self, name: str, w: int, h: int) -> None:
-        if self._active_source == "android_cast":
-            prefix = "原生投屏"
-        elif self._active_source == "app_cast":
-            prefix = f"应用流转 · {name}" if name else "应用流转"
-        else:
-            prefix = name or "Android"
-        self._title_lbl.setText(f"{prefix} · {w}×{h}")
+        if name:
+            self._display_label = name
         if (w, h) != self._last_video_size and w > 0 and h > 0:
             self._last_video_size = (w, h)
             if time.monotonic() >= self._suppress_autofit_until:
                 self._fit_window_to_video(w, h)
+        self._refresh_title_text()
 
     def _on_error_ui(self, msg: str) -> None:
-        self._title_lbl.setText(f"手机镜像错误：{msg[:50]}")
-
-    def _on_pin_toggled(self, checked: bool) -> None:
-        self._always_on_top = checked
-        self._pin_btn.setText("📌 已置顶" if checked else "置顶")
-        self._apply_topmost_flag(checked, re_show=True)
-
-    def _apply_topmost_flag(self, on_top: bool, re_show: bool) -> None:
-        flags = self.windowFlags()
-        if on_top:
-            flags |= Qt.WindowType.WindowStaysOnTopHint
-        else:
-            flags &= ~Qt.WindowType.WindowStaysOnTopHint
-        self.setWindowFlags(flags)
-        if re_show and self.isVisible():
-            self.show()
+        self._title_lbl.setText(f"安卓设备镜像错误：{msg[:44]}")
 
     def closeEvent(self, event) -> None:
         self.stop_mirror()

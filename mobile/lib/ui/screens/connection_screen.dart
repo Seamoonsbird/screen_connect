@@ -73,7 +73,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>
       setState(() => _virtualDisplays = remaining);
       final msg = remaining.isEmpty
           ? '已强制关闭所有安卓虚拟屏，侧滑返回手势已恢复'
-          : '仍检测到 ${remaining.length} 个旧版残留虚拟屏（若为旧版启动且已拔线，重插电脑或重启一次手机即可彻底清除）';
+          : '仍检测到 ${remaining.length} 个旧版残留虚拟屏（若为旧版启动且已拔线，重插电脑或重启一次安卓设备即可彻底清除）';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } finally {
       if (mounted) setState(() => _closingVd = false);
@@ -538,7 +538,7 @@ class _ModeCard extends StatelessWidget {
 
   static const _modes = [
     (ConnectMode.closed, '关闭', Icons.power_settings_new),
-    (ConnectMode.phoneMirror, '手机镜像', Icons.phone_android),
+    (ConnectMode.phoneMirror, '安卓镜像', Icons.phone_android),
     (ConnectMode.pcMirror, '电脑镜像', Icons.desktop_windows),
     (ConnectMode.extend, '拓展', Icons.fit_screen),
     (ConnectMode.share, '共享', Icons.devices_other),
@@ -748,7 +748,7 @@ class _PermissionsCard extends StatelessWidget {
           () => InputBridge.openAccessibility()),
       ('悬浮窗权限（共享模式 Win 窗口悬浮展示）', Icons.layers, state['overlay'],
           () => InputBridge.openOverlay()),
-      ('可选：激活备用输入法（正常使用请保持手机默认输入法）', Icons.keyboard, state['imeEnabled'],
+      ('可选：激活备用输入法（正常使用请保持安卓设备默认输入法）', Icons.keyboard, state['imeEnabled'],
           () => InputBridge.openIme()),
     ];
     return Card(
@@ -845,7 +845,7 @@ class _VirtualDisplayCard extends StatelessWidget {
               hasVd
                   ? '检测到 ${displays.length} 个活动虚拟屏：'
                       '${displays.map((d) => "${d['name']}(${d['w']}×${d['h']})").join("、")}'
-                  : '当前无残留虚拟屏（手机侧滑返回手势正常）',
+                  : '当前无残留虚拟屏（安卓设备侧滑返回手势正常）',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 10),

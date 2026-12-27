@@ -324,3 +324,32 @@ def get_device_screen_state(serial: str) -> tuple[bool, bool] | None:
         or "mScreenOnEarly=false" in out
     )
     return locked, screen_on
+
+
+SCREENCONNECT_IME_ID = "com.screenconnect.client/.ScreenConnectImeService"
+
+
+def get_android_default_ime(serial: str) -> str:
+    """Read Android's current `default_input_method` component ID via ADB."""
+    if not serial:
+        return ""
+    r = run_adb(["shell", "settings", "get", "secure", "default_input_method"], serial=serial, timeout=4.0)
+    if not r or r.returncode != 0:
+        return ""
+    val = (r.stdout or "").strip()
+    return "" if val in ("", "null") else val
+
+
+def set_android_default_ime(serial: str, ime_id: str) -> bool:
+    """Enable and switch Android's default IME via ADB (`ime enable` + `ime set`)."""
+    ime_id = (ime_id or "").strip()
+    if not serial or not ime_id:
+        return False
+    r = run_adb(
+        ["shell", f"ime enable '{ime_id}' >/dev/null 2>&1; ime set '{ime_id}'"],
+        serial=serial,
+        timeout=5.0,
+    )
+    ok = r is not None and r.returncode == 0
+    log.info("set_android_default_ime(%s, %s) -> %s", serial, ime_id, ok)
+    return ok

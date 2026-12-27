@@ -352,31 +352,68 @@ class MainWindow(FluentWindow):
             cfg["h"] = stream_info.get("h")
         self.host.send_json(cfg)
 
-    # ---- Phone Mirror (scrcpy + Android native MediaProjection + App Continuity) ----
+    # ---- Phone Mirror (scrcpy + Android native MediaProjection + Continuity) ----
     def _resolve_phone_mirror_max_size(self) -> int:
-        """Calculate scrcpy/MediaProjection `max_size` from the phone's real aspect ratio & tier."""
+        """Main Android->PC mirror window: effective short edge = min(device_res, setting_tier).
+        Returns scrcpy/MediaProjection max_size (long edge), or 0 for native full device res."""
         tier = self.settings.phone_mirror_resolution
-        if not tier or tier == "native":
-            return 0  # 0 = scrcpy native full resolution (no downscale)
+        target_short = tier_short_edge(tier)
+        if target_short <= 0:
+            return 0  # native = full Android device resolution (never upscales!)
         ref_w = self._tablet_w or 1080
         ref_h = self._tablet_h or 1920
+        dev_short = min(ref_w, ref_h)
+        if target_short >= dev_short:
+            return 0  # capped at Android device's real physical resolution
         w, h = compute_tier_dimensions(tier, ref_w, ref_h, allow_upscale=False)
         return max(w, h)
 
-    def _resolve_app_cast_display(self) -> tuple[str, int]:
-        """Compute scrcpy `new_display=WxH/DPI` spec and target short edge from tier + aspect."""
+    def _resolve_continuity_display(self) -> tuple[str, int]:
+        """App Continuity child window: uses Android->PC setting tier DIRECTLY
+        (MAY EXCEED physical Android screen resolution!), aspect adapts to PC window."""
         s = self.settings
-        tier = s.app_cast_resolution or "1080p"
-        short_target = tier_short_edge(tier) or 1080
+        tier = s.phone_mirror_resolution or "1080p"
+        dev_short = min(self._tablet_w, self._tablet_h) if (self._tablet_w > 0 and self._tablet_h > 0) else 1080
+        short_target = tier_short_edge(tier) or dev_short
         if not s.app_cast_tablet_mode:
-            w, h = compute_aspect_dimensions(tier, "9:16")
+            aspect = "9:16"
+            w, h = compute_aspect_dimensions(tier if tier != "native" else f"{short_target}p", aspect)
+            if tier == "native":
+                w = (short_target // 8) * 8
+                h = (int(round(short_target * 16 / 9)) // 8) * 8
             dpi = max(160, min(560, int(round(min(w, h) * 160 / 411))))
             return f"{w}x{h}/{dpi}", min(w, h)
-        w, h = compute_aspect_dimensions(tier, s.app_cast_aspect or "16:9")
+        # Tablet mode enabled: start in 16:9 landscape with tablet sw>=640dp DPI
+        if tier == "native":
+            h = (short_target // 8) * 8
+            w = (int(round(short_target * 16 / 9)) // 8) * 8
+        else:
+            w, h = compute_aspect_dimensions(tier, "16:9")
         short = min(w, h)
-        # Auto-pick DPI so smallestWidthDp >= 640dp (triggers Tablet/Dual-Pane even at 720p!)
         dpi = max(120, min(320, int(short * 160 / 640)))
-        return f"{w}x{h}/{dpi}", short_target
+        return f"{w}x{h}/{dpi}", short
+
+    def _resolve_pc_to_android_scale_and_fps(
+        self,
+        source_w: int,
+        source_h: int,
+        source_hz: int = 60,
+    ) -> tuple[float, int]:
+        """Compute exact PC->Android stream scale & FPS:
+          - resolution = min(android_device_res, setting_tier, source_screen_res)
+          - fps        = min(setting_fps, source_screen_hz)
+        """
+        src_short = min(source_w, source_h)
+        candidates: list[int] = [src_short] if src_short > 0 else []
+        if self._tablet_w > 0 and self._tablet_h > 0:
+            candidates.append(min(self._tablet_w, self._tablet_h))
+        tier_px = tier_short_edge(self.settings.resolution_tier)
+        if tier_px > 0:
+            candidates.append(tier_px)
+        eff_short = min(candidates) if candidates else src_short
+        scale = max(0.15, min(1.0, eff_short / float(max(1, src_short)))) if src_short > 0 else 1.0
+        eff_fps = max(15, min(120, int(self.settings.fps), max(15, int(source_hz or 60))))
+        return scale, eff_fps
 
     def _close_all_continuity_windows(self) -> None:
         """Stop and close all active App Continuity child virtual-display windows."""
@@ -435,7 +472,7 @@ class MainWindow(FluentWindow):
         if not pkg:
             InfoBar.info(
                 "未检测到前台应用",
-                "手机当前停留在桌面或锁屏，请先打开要流转的应用后再点击「↗ 新窗口打开」。",
+                "安卓设备当前停留在桌面或锁屏，请先打开要流转的应用后再点击「↗ 新窗口打开」。",
                 duration=3500,
                 parent=self,
             )
@@ -464,7 +501,7 @@ class MainWindow(FluentWindow):
             return
 
         scid, port, vd_name = self._continuity_slot_specs[free_slot]
-        vd_spec, short_edge = self._resolve_app_cast_display()
+        vd_spec, short_edge = self._resolve_continuity_display()
         start_arg = ("+" + pkg) if self.settings.app_cast_force_relaunch else pkg
         short_label = pkg.rsplit(".", 1)[-1] or pkg
 
@@ -519,10 +556,12 @@ class MainWindow(FluentWindow):
 
         if source == "android_cast" or (source == "auto" and not self._usb_serial):
             if not self._connected:
-                raise RuntimeError("安卓原生投屏（选择应用投屏）需要先连接手机端 App")
+                raise RuntimeError("安卓原生投屏（选择应用投屏）需要先连接安卓设备 App")
             self._close_all_continuity_windows()
             max_sz = self._resolve_phone_mirror_max_size() or max(self._tablet_w, self._tablet_h, 1920)
-            self._phone_win.start_android_cast(self.host.send_json)
+            self._phone_win.start_android_cast(
+                self.host.send_json, max_fps=self.settings.phone_mirror_max_fps
+            )
             self._phone_win.set_device_lock_state(self._phone_locked, self._phone_screen_on)
             self.host.send_json({
                 "t": "phone_cast",
@@ -660,65 +699,69 @@ class MainWindow(FluentWindow):
         if self._vdd_rect == (0, 0, 0, 0):
             raise RuntimeError("拓展模式虚拟显示器未就绪")
         idx = self._vdd_monitor if self._vdd_monitor >= 0 else 0
-        return self._start_active_protocol(self._vdd_rect, idx, self._vdd_device_name)
+        vdd_hz = (self._vdd.info.hz if (self._vdd and self._vdd.info and self._vdd.info.hz) else self.settings.vdd_fps)
+        return self._start_active_protocol(
+            self._vdd_rect, idx, self._vdd_device_name, source_hz=vdd_hz
+        )
 
     def _start_active_protocol(
         self,
         rect: tuple[int, int, int, int],
         monitor_index: int,
         output_name: str,
+        source_hz: int = 60,
     ) -> dict:
         x, y, w, h = rect
-        # Derive exact stream scale / output size from actual monitor or VDD dimensions + tier
-        self.settings.scale = compute_tier_scale(self.settings.resolution_tier, w, h)
+        # PC -> Android resolution = min(android_device, setting_tier, source_screen)
+        # PC -> Android fps        = min(setting_fps, source_hz)
+        eff_scale, eff_fps = self._resolve_pc_to_android_scale_and_fps(w, h, source_hz)
+        self.settings.scale = eff_scale
+        orig_fps = self.settings.fps
+        self.settings.fps = eff_fps
         proto = StreamProtocol.from_wire(self.settings.protocol)
-        if proto == StreamProtocol.MOONLIGHT:
-            out_w, out_h = compute_tier_dimensions(self.settings.resolution_tier, w, h)
-            info = self.moonlight_host.ensure_running(output_name=output_name, w=out_w, h=out_h)
-        else:
-            info = self.rdp_host.start(rect=rect, monitor_index=monitor_index)
+        try:
+            if proto == StreamProtocol.MOONLIGHT:
+                out_w = max(240, int(round(w * eff_scale)) & ~7)
+                out_h = max(240, int(round(h * eff_scale)) & ~7)
+                info = self.moonlight_host.ensure_running(output_name=output_name, w=out_w, h=out_h)
+            else:
+                info = self.rdp_host.start(rect=rect, monitor_index=monitor_index)
+        finally:
+            self.settings.fps = orig_fps
         # Ensure ADB reverse covers the active streaming ports when USB is attached
         self._sync_adb_reverse_ports()
         return info
 
     # ---- Extend Mode VDD lifecycle + synchronous rotation -------------------
-    def _resolve_extend_vdd_target(self) -> tuple[int, int]:
-        """Determine target Parsec VDD physical resolution for Extend Mode.
-
-        Respects `settings.resolution_tier`:
-          - `native`: use Android's physical screen resolution (or extend fallback)
-          - `720p` / `1080p` / `1440p` / `2160p`: size the VDD to match the tier
-            (so 1440p/2160p genuinely renders at 2K/4K instead of staying at 720p/1080p!)
-          - `360p` / `540p`: keep VDD on a safe 1080p desktop and let the RDP encoder
-            downscale cleanly to 360p/540p without fighting VDD driver mode limits.
-        """
-        ref_w = self._tablet_w or self.settings.extend_w
-        ref_h = self._tablet_h or self.settings.extend_h
-        tier = (self.settings.resolution_tier or "native").strip().lower()
-        if tier in ("720p", "1080p", "1440p", "2160p"):
-            return compute_tier_dimensions(tier, ref_w, ref_h, allow_upscale=True)
-        if tier in ("360p", "540p"):
-            return compute_tier_dimensions("1080p", ref_w, ref_h, allow_upscale=True)
-        return ref_w, ref_h
+    def _resolve_vdd_target(self) -> tuple[int, int, int]:
+        """Virtual Display (independent): uses `vdd_resolution` & `vdd_fps`, adapting aspect
+        ratio to the connected Android device's real screen aspect ratio."""
+        ref_w = self._tablet_w or self.settings.extend_w or 1920
+        ref_h = self._tablet_h or self.settings.extend_h or 1080
+        tier = (self.settings.vdd_resolution or "1080p").strip().lower()
+        tw, th = compute_tier_dimensions(tier, ref_w, ref_h, allow_upscale=True)
+        return tw, th, max(24, min(240, int(self.settings.vdd_fps or 60)))
 
     def _enter_extend(self) -> None:
-        target_w, target_h = self._resolve_extend_vdd_target()
+        target_w, target_h, target_hz = self._resolve_vdd_target()
         vdd_x, vdd_y = self._primary_monitor_placement()
         session = VirtualDisplaySession(
             width=target_w,
             height=target_h,
-            hz=self.settings.extend_hz,
+            hz=target_hz,
             x=vdd_x,
             y=vdd_y,
         )
         dev = session.start()
+        from virtual_display import device as vdd_dev
+        vdd_dev.set_display_dpi_scale(dev.device, self.settings.pc_to_android_dpi)
         self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
         self._vdd_device_name = dev.device
         self._refresh_extend_monitor_index()
-        log.info("extend VDD ready: %s at (%d,%d) %dx%d (tier=%s) idx=%d",
-                 dev.device, dev.x, dev.y, dev.width, dev.height,
-                 self.settings.resolution_tier, self._vdd_monitor)
+        log.info("extend VDD ready: %s at (%d,%d) %dx%d@%dHz dpi=%s (vdd_tier=%s) idx=%d",
+                 dev.device, dev.x, dev.y, dev.width, dev.height, dev.hz or target_hz,
+                 self.settings.pc_to_android_dpi, self.settings.vdd_resolution, self._vdd_monitor)
 
     def _leave_extend(self) -> None:
         session, self._vdd = self._vdd, None
@@ -799,18 +842,23 @@ class MainWindow(FluentWindow):
     def _enter_share(self) -> None:
         if not self._connected:
             return
-        w = self._tablet_w or self.settings.extend_w
-        h = self._tablet_h or self.settings.extend_h
+        w, h, _hz = self._resolve_vdd_target()
         if not self.share.enter(w, h, self._tablet_rotation):
             raise RuntimeError("虚拟显示器创建失败，请检查 Parsec VDD 驱动状态")
+        if self.share._vdd and self.share._vdd.info:
+            from virtual_display import device as vdd_dev
+            vdd_dev.set_display_dpi_scale(
+                self.share._vdd.info.device, self.settings.pc_to_android_dpi
+            )
 
     def _toggle_ime_proxy(self, visible: bool, text: str = "") -> None:
         self._ime_proxy.update_android_text(text)
         if visible:
-            # Show passively at top-center without stealing focus from active Windows apps!
-            self._ime_proxy.show_on_primary_monitor(activate=False)
+            # Auto-focus unified Win IME bar so user can type immediately; restores
+            # previous Windows foreground app automatically when Android input finishes!
+            self._ime_proxy.show_on_primary_monitor(activate=True)
         else:
-            self._ime_proxy.hide_proxy()
+            self._ime_proxy.release_focus_and_hide()
 
     # ---- Settings & Monitor change handlers ---------------------------------
     def on_settings_applied(self) -> None:
@@ -822,20 +870,27 @@ class MainWindow(FluentWindow):
             self._phone_win._on_pin_toggled(self.settings.phone_mirror_always_on_top)
         if self._mode == Mode.SHARE:
             self.share._update_ime_proxy()
+            if self.share._vdd and self.share._vdd.info:
+                from virtual_display import device as vdd_dev
+                vdd_dev.set_display_dpi_scale(
+                    self.share._vdd.info.device, self.settings.pc_to_android_dpi
+                )
         if self._connected:
             if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
                 if self.settings.protocol == StreamProtocol.RDP.value and self.rdp_host.is_running:
-                    # In Extend mode, if the chosen tier needs a larger/different VDD
-                    # (e.g. upgrading 1080p -> 1440p/2160p or switching back), recreate VDD!
+                    # Apply live DPI scaling on Extend VDD immediately
+                    if self._mode == Mode.EXTEND and self._vdd is not None and self._vdd.info:
+                        from virtual_display import device as vdd_dev
+                        vdd_dev.set_display_dpi_scale(
+                            self._vdd.info.device, self.settings.pc_to_android_dpi
+                        )
+                    # Rebuild Extend VDD if the user changed independent `vdd_resolution`
                     want_vdd_rebuild = False
                     if self._mode == Mode.EXTEND and self._vdd is not None:
-                        tw, th = self._resolve_extend_vdd_target()
+                        tw, th, _thz = self._resolve_vdd_target()
                         cur_short = min(self._vdd_rect[2], self._vdd_rect[3])
                         tgt_short = min(tw, th)
-                        tier = (self.settings.resolution_tier or "native").strip().lower()
-                        if tier in ("1440p", "2160p", "native") and tgt_short > cur_short + 120:
-                            want_vdd_rebuild = True
-                        elif tier in ("720p", "1080p") and cur_short > tgt_short + 240:
+                        if abs(tgt_short - cur_short) > 160:
                             want_vdd_rebuild = True
                     if want_vdd_rebuild:
                         self._stop_stream_hosts()
@@ -845,15 +900,21 @@ class MainWindow(FluentWindow):
                             info = self._start_pc_stream_for_extend()
                             self._push_mode_and_stream_config(info)
                         except Exception as exc:
-                            InfoBar.error("调整拓展分辨率失败", str(exc), duration=5000, parent=self)
+                            InfoBar.error("调整虚拟屏分辨率失败", str(exc), duration=5000, parent=self)
                     else:
                         rw, rh = self.rdp_host._active_rect[2], self.rdp_host._active_rect[3]
-                        self.settings.scale = compute_tier_scale(self.settings.resolution_tier, rw, rh)
+                        src_hz = (
+                            self._vdd.info.hz
+                            if (self._mode == Mode.EXTEND and self._vdd and self._vdd.info and self._vdd.info.hz)
+                            else 120
+                        )
+                        eff_scale, eff_fps = self._resolve_pc_to_android_scale_and_fps(rw, rh, src_hz)
+                        self.settings.scale = eff_scale
                         self.settings.save()
                         self.rdp_host.update_stream_params(
-                            fps=self.settings.fps,
+                            fps=eff_fps,
                             bitrate_kbps=self.settings.bitrate_kbps,
-                            scale=self.settings.scale,
+                            scale=eff_scale,
                         )
                         self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
                 else:

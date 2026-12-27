@@ -1,6 +1,10 @@
-"""Settings page: all detailed parameters (resolution tiers, codec/FPS/bitrate,
-RDP engine/port/creds, Moonlight Sunshine/PIN, Share IME, Phone Mirror & App Continuity
-tiers, VDD fallback tier, auto-reconnect) with runtime locking for non-hot-changeable items.
+"""Settings page: unified 3-group resolution & FPS configuration + PC->Android DPI
+scaling + RDP/Moonlight backend settings + Share IME & App Continuity toggles.
+
+The 3 clean resolution/FPS groups (all aspect-adaptive):
+  1. 虚拟屏幕（独立 · 拓展 / 共享模式）: 分辨率档位 + 刷新率 + Windows DPI 缩放
+  2. 电脑 → 安卓设备串流（自动取 min(安卓设备, 设定值, 串流源屏幕) ≤ 虚拟屏）: 分辨率档位 + 帧率 + 码率 + 编码格式
+  3. 安卓设备 → 电脑串流（独立 · 主镜像≤设备，应用流转可超设备）: 分辨率档位 + 帧率 + 码率 + 置顶 + 流转平板适配
 """
 from __future__ import annotations
 
@@ -12,7 +16,6 @@ from qfluentwidgets import (
     BodyLabel,
     CardWidget,
     ComboBox,
-    CompactSpinBox,
     DoubleSpinBox,
     InfoBar,
     LineEdit,
@@ -30,33 +33,34 @@ from models import (
     RdpBackend,
     StreamProtocol,
     compute_aspect_dimensions,
-    tier_short_edge,
 )
 
 _ALL_TIERS = (
-    ("原生分辨率（不缩放）", "native"),
-    ("360p（超省带宽）", "360p"),
-    ("540p（流畅省流）", "540p"),
-    ("720p（标清流畅）", "720p"),
-    ("1080p（高清推荐）", "1080p"),
-    ("1440p（2K 超清）", "1440p"),
-    ("2160p（4K 极清）", "2160p"),
-)
-
-_EXPLICIT_TIERS = (
+    ("原生分辨率", "native"),
     ("360p", "360p"),
     ("540p", "540p"),
     ("720p", "720p"),
     ("1080p（推荐）", "1080p"),
-    ("1440p（2K）", "1440p"),
-    ("2160p（4K）", "2160p"),
+    ("1440p (2K)", "1440p"),
+    ("2160p (4K)", "2160p"),
 )
 
 _VDD_TIERS = (
-    ("720p（1280×720）", "720p"),
-    ("1080p（1920×1080 · 推荐）", "1080p"),
-    ("1440p（2560×1440）", "1440p"),
-    ("2160p（3840×2160）", "2160p"),
+    ("720p", "720p"),
+    ("1080p（推荐）", "1080p"),
+    ("1440p (2K)", "1440p"),
+    ("2160p (4K)", "2160p"),
+)
+
+_DPI_OPTIONS = (
+    ("自动（Windows 推荐）", 0),
+    ("100%", 100),
+    ("125%", 125),
+    ("150%", 150),
+    ("175%", 175),
+    ("200%", 200),
+    ("225%", 225),
+    ("250%", 250),
 )
 
 
@@ -91,7 +95,8 @@ class SettingsPage(QWidget):
         layout.addWidget(StrongBodyLabel("串流与协同设置", content))
 
         self.lock_banner = BodyLabel(
-            "当前正在运行：编码格式、RDP 引擎/端口/账密、手机镜像分辨率/码率、应用流转开关与虚拟屏默认档位已锁定（切回「关闭」模式可修改）",
+            "当前正在运行：编码格式、RDP 引擎/端口/账密与安卓设备镜像码率已锁定（切回「关闭」模式可修改）；"
+            "RDP 分辨率/帧率/码率、共享 IME 与虚拟屏 DPI 支持热切换。",
             content,
         )
         self.lock_banner.setStyleSheet("color: #d97706; font-weight: 600;")
@@ -99,54 +104,171 @@ class SettingsPage(QWidget):
         self.lock_banner.setVisible(False)
         layout.addWidget(self.lock_banner)
 
-        # ---------- Card 1: Dual Streaming Quality ----------
-        proto_card = CardWidget(content)
-        pl = QVBoxLayout(proto_card)
+        # ---------- Card 1: 1) Virtual Display (Independent) ----------
+        vdd_card = CardWidget(content)
+        vl = QVBoxLayout(vdd_card)
+        vl.setContentsMargins(16, 14, 16, 14)
+        vl.setSpacing(10)
+        vl.addWidget(StrongBodyLabel("① 虚拟屏幕设置（独立 · 拓展 / 共享模式）", vdd_card))
+
+        vdd_res_row = QHBoxLayout()
+        vdd_res_row.addWidget(BodyLabel("虚拟屏幕分辨率档位:", vdd_card))
+        self.vdd_res_combo = ComboBox(vdd_card)
+        for label, val in _VDD_TIERS:
+            self.vdd_res_combo.addItem(label, userData=val)
+        self.vdd_res_combo.currentIndexChanged.connect(self._on_vdd_setting_changed)
+        vdd_res_row.addWidget(self.vdd_res_combo, 1)
+        vl.addLayout(vdd_res_row)
+
+        vdd_fps_row = QHBoxLayout()
+        vdd_fps_row.addWidget(BodyLabel("虚拟屏幕刷新率 (24–240 Hz):", vdd_card))
+        self.vdd_fps_spin = SpinBox(vdd_card)
+        self.vdd_fps_spin.setRange(24, 240)
+        vdd_fps_row.addWidget(self.vdd_fps_spin)
+        vl.addLayout(vdd_fps_row)
+
+        vdd_dpi_row = QHBoxLayout()
+        vdd_dpi_row.addWidget(BodyLabel("Windows DPI 缩放（电脑投至安卓设备）:", vdd_card))
+        self.dpi_combo = ComboBox(vdd_card)
+        for label, val in _DPI_OPTIONS:
+            self.dpi_combo.addItem(label, userData=val)
+        self.dpi_combo.currentIndexChanged.connect(self._on_dpi_changed)
+        vdd_dpi_row.addWidget(self.dpi_combo, 1)
+        vl.addLayout(vdd_dpi_row)
+
+        vdd_note = BodyLabel(
+            "虚拟屏幕按设定档位与安卓设备屏幕比例自适应创建，DPI 缩放会直接应用到拓展/共享虚拟屏。",
+            vdd_card,
+        )
+        vdd_note.setWordWrap(True)
+        vl.addWidget(vdd_note)
+        layout.addWidget(vdd_card)
+
+        # ---------- Card 2: 2) PC -> Android Streaming ----------
+        pc2a_card = CardWidget(content)
+        pl = QVBoxLayout(pc2a_card)
         pl.setContentsMargins(16, 14, 16, 14)
         pl.setSpacing(10)
-        pl.addWidget(StrongBodyLabel("画质与帧率参数（协议类型在首页模式下方切换）", proto_card))
+        pl.addWidget(StrongBodyLabel("② 电脑 → 安卓设备串流（电脑镜像 / 拓展 · 协议在首页切换）", pc2a_card))
 
-        self.codec_hint_label = BodyLabel("视频编码格式", proto_card)
+        self.codec_hint_label = BodyLabel("视频编码格式", pc2a_card)
         self.codec_hint_label.setWordWrap(True)
         pl.addWidget(self.codec_hint_label)
-        self.codec_combo = ComboBox(proto_card)
+        self.codec_combo = ComboBox(pc2a_card)
         self.codec_combo.addItem("HEVC (H.265 · 推荐)", userData="hevc")
         self.codec_combo.addItem("H.264 (AVC · 最佳兼容)", userData="h264")
         self.codec_combo.addItem("AV1 (需硬件支持)", userData="av1")
         pl.addWidget(self.codec_combo)
 
-        pl.addWidget(BodyLabel("串流分辨率档位（电脑镜像 / 拓展 · 按实际屏幕比例计算）", proto_card))
-        self.res_tier_combo = ComboBox(proto_card)
+        p2a_res_row = QHBoxLayout()
+        p2a_res_row.addWidget(BodyLabel("串流分辨率档位:", pc2a_card))
+        self.res_tier_combo = ComboBox(pc2a_card)
         for label, val in _ALL_TIERS:
             self.res_tier_combo.addItem(label, userData=val)
         self.res_tier_combo.currentIndexChanged.connect(self._on_resolution_tier_changed)
-        pl.addWidget(self.res_tier_combo)
+        p2a_res_row.addWidget(self.res_tier_combo, 1)
+        pl.addLayout(p2a_res_row)
 
-        tier_note = BodyLabel(
-            "拓展模式下 Parsec 虚拟屏始终维持安全标准分辨率，仅在编码推流层按此档位缩放（支持 RDP 运行中热切换，绝不与 VDD 驱动冲突）。",
-            proto_card,
+        p2a_note = BodyLabel(
+            "实际串流分辨率自动取 min(安卓设备分辨率, 设定档位, 串流源屏幕/虚拟屏分辨率)，"
+            "实际帧率自动取 min(设定帧率, 串流源刷新率)。",
+            pc2a_card,
         )
-        tier_note.setWordWrap(True)
-        pl.addWidget(tier_note)
+        p2a_note.setWordWrap(True)
+        pl.addWidget(p2a_note)
 
         fps_row = QHBoxLayout()
-        fps_row.addWidget(BodyLabel("帧率 (10–120 FPS):", proto_card))
-        self.fps_spin = SpinBox(proto_card)
-        self.fps_spin.setRange(10, 120)
+        fps_row.addWidget(BodyLabel("串流帧率 (15–120 FPS):", pc2a_card))
+        self.fps_spin = SpinBox(pc2a_card)
+        self.fps_spin.setRange(15, 120)
         fps_row.addWidget(self.fps_spin)
         pl.addLayout(fps_row)
 
         br_row = QHBoxLayout()
-        br_row.addWidget(BodyLabel("码率 (1.0–80.0 Mbps):", proto_card))
-        self.bitrate_spin = DoubleSpinBox(proto_card)
+        br_row.addWidget(BodyLabel("串流码率 (1.0–80.0 Mbps):", pc2a_card))
+        self.bitrate_spin = DoubleSpinBox(pc2a_card)
         self.bitrate_spin.setRange(1.0, 80.0)
         self.bitrate_spin.setDecimals(1)
         self.bitrate_spin.setSingleStep(1.0)
         br_row.addWidget(self.bitrate_spin)
         pl.addLayout(br_row)
-        layout.addWidget(proto_card)
+        layout.addWidget(pc2a_card)
 
-        # ---------- Card 2: RDP Protocol Settings ----------
+        # ---------- Card 3: 3) Android -> PC Streaming + Continuity + Share IME ----------
+        a2pc_card = CardWidget(content)
+        sl = QVBoxLayout(a2pc_card)
+        sl.setContentsMargins(16, 14, 16, 14)
+        sl.setSpacing(10)
+        sl.addWidget(StrongBodyLabel("③ 安卓设备 → 电脑串流（独立 · 镜像与流转新窗口）与共享输入法", a2pc_card))
+
+        pm_res_row = QHBoxLayout()
+        pm_res_row.addWidget(BodyLabel("串流分辨率档位:", a2pc_card))
+        self.pm_res_combo = ComboBox(a2pc_card)
+        for label, val in _ALL_TIERS:
+            self.pm_res_combo.addItem(label, userData=val)
+        self.pm_res_combo.currentIndexChanged.connect(self._on_a2pc_setting_changed)
+        pm_res_row.addWidget(self.pm_res_combo, 1)
+        sl.addLayout(pm_res_row)
+
+        pm_fps_row = QHBoxLayout()
+        pm_fps_row.addWidget(BodyLabel("串流帧率 (15–120 FPS):", a2pc_card))
+        self.pm_fps_spin = SpinBox(a2pc_card)
+        self.pm_fps_spin.setRange(15, 120)
+        pm_fps_row.addWidget(self.pm_fps_spin)
+        pm_fps_row.addWidget(BodyLabel("码率 (Mbps):", a2pc_card))
+        self.pm_bitrate_spin = SpinBox(a2pc_card)
+        self.pm_bitrate_spin.setRange(1, 30)
+        pm_fps_row.addWidget(self.pm_bitrate_spin)
+        sl.addLayout(pm_fps_row)
+
+        a2pc_note = BodyLabel(
+            "镜像主窗口最高不超过安卓设备物理分辨率（取 min(设备分辨率, 设定档位)）；"
+            "顶部「↗ 新窗口打开」的应用流转窗口直接使用设定档位（可高于物理分辨率，比例跟随 PC 窗口自适应）。",
+            a2pc_card,
+        )
+        a2pc_note.setWordWrap(True)
+        sl.addWidget(a2pc_note)
+
+        pm_opt_row = QHBoxLayout()
+        pm_opt_row.addWidget(BodyLabel("默认窗口置顶", a2pc_card))
+        self.pm_top_switch = SwitchButton(a2pc_card)
+        pm_opt_row.addWidget(self.pm_top_switch)
+        pm_opt_row.addSpacing(12)
+        pm_opt_row.addWidget(BodyLabel("流转新窗口平板布局 (sw≥600dp)", a2pc_card))
+        self.ac_tablet_switch = SwitchButton(a2pc_card)
+        self.ac_tablet_switch.checkedChanged.connect(self._on_a2pc_setting_changed)
+        pm_opt_row.addWidget(self.ac_tablet_switch)
+        pm_opt_row.addStretch(1)
+        sl.addLayout(pm_opt_row)
+
+        ac_relaunch_row = QHBoxLayout()
+        ac_relaunch_row.addWidget(BodyLabel("流转时重载应用以立即生效新分辨率/平板布局 (+)", a2pc_card))
+        self.ac_relaunch_switch = SwitchButton(a2pc_card)
+        self.ac_relaunch_switch.checkedChanged.connect(self._on_a2pc_setting_changed)
+        ac_relaunch_row.addWidget(self.ac_relaunch_switch)
+        ac_relaunch_row.addStretch(1)
+        sl.addLayout(ac_relaunch_row)
+
+        sl.addWidget(BodyLabel("共享模式输入方案 (IME · 支持运行中热切换并自动切换安卓默认输入法)", a2pc_card))
+        self.ime_combo = ComboBox(a2pc_card)
+        self.ime_combo.addItem("安卓端输入法（推荐 · UHID 虚拟键盘，自动恢复原三方拼音输入法）", userData=ImeMode.ANDROID.value)
+        self.ime_combo.addItem("Windows 端一体化悬浮输入条（自动获焦与归还，自动切至配套输入法）", userData=ImeMode.WINDOWS.value)
+        self.ime_combo.currentIndexChanged.connect(self._on_ime_mode_changed)
+        sl.addWidget(self.ime_combo)
+
+        ar_row = QHBoxLayout()
+        ar_row.addWidget(BodyLabel("断线自动重连", a2pc_card))
+        self.auto_reconnect = SwitchButton(a2pc_card)
+        ar_row.addWidget(self.auto_reconnect)
+        ar_row.addStretch(1)
+        sl.addLayout(ar_row)
+
+        self.apply_btn = PrimaryPushButton("保存并同步参数到安卓设备", a2pc_card)
+        self.apply_btn.clicked.connect(self._on_apply)
+        sl.addWidget(self.apply_btn)
+        layout.addWidget(a2pc_card)
+
+        # ---------- Card 4: RDP Protocol Settings ----------
         rdp_card = CardWidget(content)
         rl = QVBoxLayout(rdp_card)
         rl.setContentsMargins(16, 14, 16, 14)
@@ -180,7 +302,7 @@ class SettingsPage(QWidget):
         rl.addWidget(self.rdp_status_label)
         layout.addWidget(rdp_card)
 
-        # ---------- Card 3: Moonlight (Sunshine / Apollo) Settings ----------
+        # ---------- Card 5: Moonlight (Sunshine / Apollo) Settings ----------
         ml_card = CardWidget(content)
         mll = QVBoxLayout(ml_card)
         mll.setContentsMargins(16, 14, 16, 14)
@@ -202,7 +324,7 @@ class SettingsPage(QWidget):
 
         pin_row = QHBoxLayout()
         self.ml_pin_edit = LineEdit(ml_card)
-        self.ml_pin_edit.setPlaceholderText("输入安卓端显示的 4 位配对 PIN")
+        self.ml_pin_edit.setPlaceholderText("输入安卓设备显示的 4 位配对 PIN")
         self.ml_pin_btn = PushButton("完成配对", ml_card)
         self.ml_pin_btn.clicked.connect(self._submit_moonlight_pin)
         pin_row.addWidget(self.ml_pin_edit, 1)
@@ -210,120 +332,13 @@ class SettingsPage(QWidget):
         mll.addLayout(pin_row)
         layout.addWidget(ml_card)
 
-        # ---------- Card 4: Share IME, Phone Mirror, App Continuity & VDD ----------
-        misc_card = CardWidget(content)
-        sl = QVBoxLayout(misc_card)
-        sl.setContentsMargins(16, 14, 16, 14)
-        sl.setSpacing(10)
-        sl.addWidget(StrongBodyLabel("输入法、手机镜像、应用流转与虚拟屏", misc_card))
-
-        sl.addWidget(BodyLabel("共享模式输入方案 (IME · 支持运行中热切换)", misc_card))
-        self.ime_combo = ComboBox(misc_card)
-        self.ime_combo.addItem("安卓端输入法（推荐 · UHID 虚拟物理键盘，直接驱动三方拼音输入法）", userData=ImeMode.ANDROID.value)
-        self.ime_combo.addItem("Windows 端顶部悬浮输入条（实时同步安卓输入框，不抢焦点）", userData=ImeMode.WINDOWS.value)
-        self.ime_combo.currentIndexChanged.connect(self._on_ime_mode_changed)
-        sl.addWidget(self.ime_combo)
-
-        pm_res_row = QHBoxLayout()
-        pm_res_row.addWidget(BodyLabel("手机镜像分辨率档位:", misc_card))
-        self.pm_res_combo = ComboBox(misc_card)
-        for label, val in _ALL_TIERS:
-            self.pm_res_combo.addItem(label, userData=val)
-        pm_res_row.addWidget(self.pm_res_combo, 1)
-        sl.addLayout(pm_res_row)
-
-        pm_row = QHBoxLayout()
-        pm_row.addWidget(BodyLabel("手机镜像码率 (Mbps · 运行中锁定):", misc_card))
-        self.pm_bitrate_spin = SpinBox(misc_card)
-        self.pm_bitrate_spin.setRange(1, 30)
-        pm_row.addWidget(self.pm_bitrate_spin)
-        pm_row.addWidget(BodyLabel("默认置顶:", misc_card))
-        self.pm_top_switch = SwitchButton(misc_card)
-        pm_row.addWidget(self.pm_top_switch)
-        sl.addLayout(pm_row)
-
-        # ---- Single-App Continuity: Independent Tablet / Custom-Aspect Toggle ----
-        sl.addWidget(StrongBodyLabel("应用流转新窗口（在手机镜像顶部点击「↗ 新窗口打开」，最多同时 3 个窗口）", misc_card))
-
-        ac_toggle_row = QHBoxLayout()
-        ac_toggle_row.addWidget(BodyLabel("新窗口启用平板适配（sw≥600dp · 实验性）", misc_card))
-        self.ac_tablet_switch = SwitchButton(misc_card)
-        self.ac_tablet_switch.checkedChanged.connect(self._on_app_cast_control_changed)
-        ac_toggle_row.addWidget(self.ac_tablet_switch)
-        ac_toggle_row.addStretch(1)
-        sl.addLayout(ac_toggle_row)
-
-        ac_warn = BodyLabel(
-            "所有「↗ 新窗口打开」的流转虚拟屏均不受手机陀螺仪控制，拖动 PC 窗口边缘即可实时改变比例与横竖屏；"
-            "开启平板适配后默认横屏打开并匹配平板 DPI（sw≥600dp）触发双栏，关闭则以手机竖屏布局安全启动。",
-            misc_card,
-        )
-        ac_warn.setWordWrap(True)
-        sl.addWidget(ac_warn)
-
-        ac_tier_row = QHBoxLayout()
-        ac_tier_row.addWidget(BodyLabel("流转分辨率档位:", misc_card))
-        self.ac_res_combo = ComboBox(misc_card)
-        for label, val in _EXPLICIT_TIERS:
-            self.ac_res_combo.addItem(label, userData=val)
-        self.ac_res_combo.currentIndexChanged.connect(self._on_app_cast_control_changed)
-        ac_tier_row.addWidget(self.ac_res_combo, 1)
-
-        ac_tier_row.addWidget(BodyLabel("初始比例:", misc_card))
-        self.ac_aspect_combo = ComboBox(misc_card)
-        self.ac_aspect_combo.addItem("横屏 16:9", userData="16:9")
-        self.ac_aspect_combo.addItem("横屏 16:10", userData="16:10")
-        self.ac_aspect_combo.addItem("横屏 4:3", userData="4:3")
-        self.ac_aspect_combo.addItem("竖屏 9:16", userData="9:16")
-        self.ac_aspect_combo.currentIndexChanged.connect(self._on_app_cast_control_changed)
-        ac_tier_row.addWidget(self.ac_aspect_combo, 1)
-        sl.addLayout(ac_tier_row)
-
-        self.ac_sw_hint = BodyLabel("", misc_card)
-        self.ac_sw_hint.setWordWrap(True)
-        sl.addWidget(self.ac_sw_hint)
-
-        ac_relaunch_row = QHBoxLayout()
-        ac_relaunch_row.addWidget(BodyLabel("流转时重载应用以生效新比例/平板布局 (+)", misc_card))
-        self.ac_relaunch_switch = SwitchButton(misc_card)
-        self.ac_relaunch_switch.checkedChanged.connect(self._on_app_cast_control_changed)
-        ac_relaunch_row.addWidget(self.ac_relaunch_switch)
-        ac_relaunch_row.addStretch(1)
-        sl.addLayout(ac_relaunch_row)
-
-        # ---- Parsec VDD fallback resolution tier ----
-        sl.addWidget(BodyLabel("拓展虚拟屏兜底档位（未读到安卓尺寸时使用 · 运行中锁定）", misc_card))
-        vdd_row = QHBoxLayout()
-        self.extend_res_combo = ComboBox(misc_card)
-        for label, val in _VDD_TIERS:
-            self.extend_res_combo.addItem(label, userData=val)
-        vdd_row.addWidget(self.extend_res_combo, 1)
-        vdd_row.addWidget(BodyLabel("@", misc_card))
-        self.extend_hz_spin = CompactSpinBox(misc_card)
-        self.extend_hz_spin.setRange(24, 240)
-        vdd_row.addWidget(self.extend_hz_spin)
-        vdd_row.addWidget(BodyLabel("Hz", misc_card))
-        sl.addLayout(vdd_row)
-
-        ar_row = QHBoxLayout()
-        ar_row.addWidget(BodyLabel("断线自动重连", misc_card))
-        self.auto_reconnect = SwitchButton(misc_card)
-        ar_row.addWidget(self.auto_reconnect)
-        ar_row.addStretch(1)
-        sl.addLayout(ar_row)
-
-        self.apply_btn = PrimaryPushButton("保存并同步参数到安卓端", misc_card)
-        self.apply_btn.clicked.connect(self._on_apply)
-        sl.addWidget(self.apply_btn)
-        layout.addWidget(misc_card)
-
         layout.addStretch(1)
         self.load_from_settings(self._win.settings)
         self.refresh_backend_status()
 
     # ---- settings binding & runtime locks -----------------------------------
     @staticmethod
-    def _select_combo_data(combo: ComboBox, value: str) -> None:
+    def _select_combo_data(combo: ComboBox, value) -> None:
         for i in range(combo.count()):
             if combo.itemData(i) == value:
                 combo.setCurrentIndex(i)
@@ -332,31 +347,52 @@ class SettingsPage(QWidget):
     def load_from_settings(self, s: Settings) -> None:
         self._loading = True
         try:
+            self._select_combo_data(self.vdd_res_combo, s.vdd_resolution)
+            self.vdd_fps_spin.setValue(s.vdd_fps)
+            self._select_combo_data(self.dpi_combo, s.pc_to_android_dpi)
             self._select_combo_data(self.codec_combo, s.codec)
             self._select_combo_data(self.res_tier_combo, s.resolution_tier)
             self.fps_spin.setValue(s.fps)
             self.bitrate_spin.setValue(s.bitrate_kbps / 1000.0)
+            self._select_combo_data(self.pm_res_combo, s.phone_mirror_resolution)
+            self.pm_fps_spin.setValue(s.phone_mirror_max_fps)
+            self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
+            self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
+            self.ac_tablet_switch.setChecked(s.app_cast_tablet_mode)
+            self.ac_relaunch_switch.setChecked(s.app_cast_force_relaunch)
+            self._select_combo_data(self.ime_combo, s.ime_mode)
             self._select_combo_data(self.rdp_backend_combo, s.rdp_backend)
             self.rdp_port_spin.setValue(s.rdp_port)
             self.rdp_user_edit.setText(s.rdp_username)
             self.rdp_pass_edit.setText(s.rdp_password)
-            self._select_combo_data(self.ime_combo, s.ime_mode)
-            self._select_combo_data(self.pm_res_combo, s.phone_mirror_resolution)
-            self.pm_bitrate_spin.setValue(s.phone_mirror_bitrate_mbps)
-            self.pm_top_switch.setChecked(s.phone_mirror_always_on_top)
-            self.ac_tablet_switch.setChecked(s.app_cast_tablet_mode)
-            self._select_combo_data(self.ac_res_combo, s.app_cast_resolution)
-            self._select_combo_data(self.ac_aspect_combo, s.app_cast_aspect)
-            self.ac_relaunch_switch.setChecked(s.app_cast_force_relaunch)
-            self._select_combo_data(self.extend_res_combo, s.extend_resolution)
-            self.extend_hz_spin.setValue(s.extend_hz)
             self.auto_reconnect.setChecked(s.auto_reconnect)
             self._sync_locks_and_codec()
         finally:
             self._loading = False
 
+    def _on_vdd_setting_changed(self, *_args) -> None:
+        if self._loading or not self.vdd_res_combo.isEnabled():
+            return
+        tier = self.vdd_res_combo.currentData() or "1080p"
+        if self._win.settings.vdd_resolution == tier:
+            return
+        self._win.settings.vdd_resolution = tier
+        ew, eh = compute_aspect_dimensions(tier, "16:9")
+        self._win.settings.extend_w, self._win.settings.extend_h = ew, eh
+        self._win.settings.save()
+        self._win.on_settings_applied()
+
+    def _on_dpi_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        dpi = int(self.dpi_combo.currentData() or 0)
+        if self._win.settings.pc_to_android_dpi == dpi:
+            return
+        self._win.settings.pc_to_android_dpi = dpi
+        self._win.settings.save()
+        self._win.on_settings_applied()
+
     def _on_resolution_tier_changed(self, *_args) -> None:
-        """Apply resolution tier immediately on selection (hot-updates RDP & persists)."""
         if self._loading or not self.res_tier_combo.isEnabled():
             return
         tier = self.res_tier_combo.currentData() or "native"
@@ -366,8 +402,16 @@ class SettingsPage(QWidget):
         self._win.settings.save()
         self._win.on_settings_applied()
 
+    def _on_a2pc_setting_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        s = self._win.settings
+        s.phone_mirror_resolution = self.pm_res_combo.currentData() or "1080p"
+        s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
+        s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
+        s.save()
+
     def _on_ime_mode_changed(self, *_args) -> None:
-        """Hot-switch Share Mode IME immediately without needing to scroll down & click Save."""
         if self._loading:
             return
         mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
@@ -377,21 +421,7 @@ class SettingsPage(QWidget):
         self._win.settings.save()
         self._win.on_settings_applied()
 
-    def _on_app_cast_control_changed(self, *_args) -> None:
-        """Auto-persist App Continuity switches/combos immediately so switching back
-        to Home never resets unsaved toggles."""
-        self._sync_app_cast_ui()
-        if self._loading:
-            return
-        s = self._win.settings
-        s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
-        s.app_cast_resolution = self.ac_res_combo.currentData() or "1080p"
-        s.app_cast_aspect = self.ac_aspect_combo.currentData() or "16:9"
-        s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
-        s.save()
-
     def set_running_locked(self, locked: bool) -> None:
-        """Disable parameters that cannot safely hot-change while a mode is running."""
         self._running_locked = locked
         self.lock_banner.setVisible(locked)
         self._sync_locks_and_codec()
@@ -414,46 +444,24 @@ class SettingsPage(QWidget):
                 + "）"
             )
 
-        # Moonlight FPS / bitrate / resolution tier only apply on stream start; RDP hot-updates live!
         ml_locked = locked and (not is_rdp)
         self.res_tier_combo.setEnabled(not ml_locked)
         self.fps_spin.setEnabled(not ml_locked)
         self.bitrate_spin.setEnabled(not ml_locked)
 
+        # VDD resolution & DPI can update anytime (Extend rebuilds VDD cleanly; DPI applies live!)
+        self.vdd_res_combo.setEnabled(not ml_locked)
+        self.vdd_fps_spin.setEnabled(not locked)
+        self.dpi_combo.setEnabled(True)
+
         self.rdp_backend_combo.setEnabled(not locked)
         self.rdp_port_spin.setEnabled(not locked)
         self.rdp_user_edit.setEnabled(not locked)
         self.rdp_pass_edit.setEnabled(not locked)
-        self.pm_res_combo.setEnabled(not locked)
+        self.pm_res_combo.setEnabled(True)  # new continuity windows pick up immediately!
+        self.pm_fps_spin.setEnabled(True)
         self.pm_bitrate_spin.setEnabled(not locked)
-        self.ac_tablet_switch.setEnabled(True)  # new continuity windows can toggle tablet mode anytime!
-        self.extend_res_combo.setEnabled(not locked)
-        self.extend_hz_spin.setEnabled(not locked)
-        self._sync_app_cast_ui()
-
-    def _sync_app_cast_ui(self) -> None:
-        self.ac_res_combo.setEnabled(True)
-        self.ac_aspect_combo.setEnabled(self.ac_tablet_switch.isChecked())
-        self._update_ac_sw_hint()
-
-    def _update_ac_sw_hint(self) -> None:
-        tier = self.ac_res_combo.currentData() or "1080p"
-        if not self.ac_tablet_switch.isChecked():
-            w, h = compute_aspect_dimensions(tier, "9:16")
-            dpi = max(160, int(round(min(w, h) * 160 / 411)))
-            self.ac_sw_hint.setText(
-                f"当前关闭：按手机竖屏比例运行（{w}×{h} @ {dpi} DPI · 普通手机布局）"
-            )
-            return
-        aspect = self.ac_aspect_combo.currentData() or "16:9"
-        w, h = compute_aspect_dimensions(tier, aspect)
-        short = min(w, h)
-        # Auto-pick DPI so smallestWidthDp >= 640dp (reliably triggers Tablet / Dual-Pane!)
-        dpi = max(120, min(320, int(short * 160 / 640)))
-        sw = int(short * 160 / max(1, dpi))
-        self.ac_sw_hint.setText(
-            f"初始虚拟屏：{w}×{h} @ {dpi} DPI · sw={sw}dp（可触发平板/双栏适配）· 拖拽窗口可实时改比例"
-        )
+        self.ac_tablet_switch.setEnabled(True)
 
     def read_settings(self, s: Settings) -> None:
         if self.codec_combo.isEnabled():
@@ -464,20 +472,22 @@ class SettingsPage(QWidget):
             s.fps = self.fps_spin.value()
         if self.bitrate_spin.isEnabled():
             s.bitrate_kbps = int(round(self.bitrate_spin.value() * 1000))
+        if self.vdd_res_combo.isEnabled():
+            s.vdd_resolution = self.vdd_res_combo.currentData() or "1080p"
+            ew, eh = compute_aspect_dimensions(s.vdd_resolution, "16:9")
+            s.extend_w, s.extend_h = ew, eh
+        if self.vdd_fps_spin.isEnabled():
+            s.vdd_fps = self.vdd_fps_spin.value()
+        s.pc_to_android_dpi = int(self.dpi_combo.currentData() or 0)
+        s.phone_mirror_resolution = self.pm_res_combo.currentData() or "1080p"
+        s.phone_mirror_max_fps = self.pm_fps_spin.value()
         if not self._running_locked:
             s.rdp_backend = self.rdp_backend_combo.currentData() or RdpBackend.IRONRDP.value
             s.rdp_port = self.rdp_port_spin.value()
             s.rdp_username = self.rdp_user_edit.text().strip() or "screenconnect"
             s.rdp_password = self.rdp_pass_edit.text() or "screenconnect"
-            s.phone_mirror_resolution = self.pm_res_combo.currentData() or "1080p"
             s.phone_mirror_bitrate_mbps = self.pm_bitrate_spin.value()
-            s.extend_resolution = self.extend_res_combo.currentData() or "1080p"
-            ew, eh = compute_aspect_dimensions(s.extend_resolution, "16:9")
-            s.extend_w, s.extend_h = ew, eh
-            s.extend_hz = self.extend_hz_spin.value()
         s.app_cast_tablet_mode = self.ac_tablet_switch.isChecked()
-        s.app_cast_resolution = self.ac_res_combo.currentData() or "1080p"
-        s.app_cast_aspect = self.ac_aspect_combo.currentData() or "16:9"
         s.app_cast_force_relaunch = self.ac_relaunch_switch.isChecked()
         s.ime_mode = self.ime_combo.currentData() or ImeMode.ANDROID.value
         s.phone_mirror_always_on_top = self.pm_top_switch.isChecked()
@@ -487,7 +497,7 @@ class SettingsPage(QWidget):
         self.read_settings(self._win.settings)
         self._win.settings.save()
         self._win.on_settings_applied()
-        InfoBar.success("设置已保存", "串流参数已生效并同步到安卓端", duration=2500, parent=self)
+        InfoBar.success("设置已保存", "串流参数已生效并同步到安卓设备", duration=2500, parent=self)
 
     def refresh_backend_status(self) -> None:
         rdp = self._win.rdp_host.detect_status()

@@ -318,7 +318,7 @@ class ScrcpyHost:
             raise RuntimeError(f"缺少 scrcpy-server 文件：{SCRCPY_SERVER_LOCAL}")
         adb_exe = find_adb()
         if not adb_exe:
-            raise RuntimeError("未检测到 adb，手机镜像模式需要 ADB（有线或无线调试）")
+            raise RuntimeError("未检测到 adb，安卓设备镜像模式需要 ADB（有线或无线调试）")
 
         self._stop.clear()
         self._thread = threading.Thread(
@@ -326,8 +326,7 @@ class ScrcpyHost:
         )
         self._thread.start()
 
-    def stop(self) -> None:
-        self._stop.set()
+    def _close_attempt_resources(self) -> None:
         for s in (self._video_sock, self._ctrl_sock):
             if s is not None:
                 try:
@@ -338,24 +337,26 @@ class ScrcpyHost:
         self._ctrl_sock = None
         proc, self._proc = self._proc, None
         if proc is not None:
-            # Closing stdin sends instant EOF to the on-device shell watchdog so
-            # scrcpy-server terminates cleanly and releases its VirtualDisplay!
             if proc.stdin is not None:
                 try:
                     proc.stdin.close()
                 except OSError:
                     pass
             try:
-                proc.wait(timeout=1.5)
+                proc.wait(timeout=1.2)
             except Exception:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=1.0)
+                    proc.wait(timeout=0.8)
                 except Exception:
                     try:
                         proc.kill()
                     except Exception:
                         pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._close_attempt_resources()
         if self._new_display:
             # Belt-and-suspenders: ensure ONLY this scid's VirtualDisplay is cleaned up
             # (never kill sibling continuity windows or the main phone mirror!)
@@ -441,9 +442,14 @@ class ScrcpyHost:
     def send_scroll(self, nx: float, ny: float, hscroll: float, vscroll: float) -> None:
         px = max(0, min(self.video_w - 1, int(nx * self.video_w)))
         py = max(0, min(self.video_h - 1, int(ny * self.video_h)))
-        # scrcpy v2+/v3+ scroll uses fixed-point int16 (-1..1 -> -32768..32767)
-        hs = max(-32768, min(32767, int(hscroll * 32767)))
-        vs = max(-32768, min(32767, int(vscroll * 32767)))
+        # scrcpy v2+/v3+/v5+ scroll decodes i16FixedPointToFloat(s) * 16.0f
+        # (so range [-16.0, +16.0) maps linearly to [-32768, +32767]).
+        hs = max(-32768, min(32767, int(round((hscroll / 16.0) * 32767))))
+        vs = max(-32768, min(32767, int(round((vscroll / 16.0) * 32767))))
+        if hscroll != 0.0 and hs == 0:
+            hs = 1 if hscroll > 0 else -1
+        if vscroll != 0.0 and vs == 0:
+            vs = 1 if vscroll > 0 else -1
         pkt = struct.pack(
             ">BiiHHhhI",
             TYPE_INJECT_SCROLL_EVENT,
@@ -467,187 +473,28 @@ class ScrcpyHost:
             except OSError as exc:
                 log.debug("scrcpy ctrl send failed: %s", exc)
 
-    # ---- main streaming loop ------------------------------------------------
+    # ---- main streaming loop (with seamless reconnect for main mirror) ------
     def _run(self) -> None:
+        # On Android 14-17 (e.g. Honor/Huawei), creating a new VirtualDisplay in a
+        # continuity child window can occasionally cause DisplayManager to drop the
+        # main Display #0 mirror socket momentarily. Auto-reconnect seamlessly!
+        max_attempts = 1 if self._new_display else 5
+        attempt = 0
         try:
-            scid = self._scid
-            # CRITICAL: Push to a per-scid jar path + cleanup=false so launching a
-            # continuity window NEVER overwrites/truncates the jar currently mmapped
-            # by the running main scrcpy-server process (which causes SIGBUS / socket closed)!
-            remote_jar = f"/data/local/tmp/scrcpy-server_{scid:08x}.jar"
-            if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), remote_jar):
-                raise RuntimeError("adb push scrcpy-server 失败")
-
-            socket_name = f"localabstract:scrcpy_{scid:08x}"
-            if not setup_forward(self._serial, self._local_port, socket_name):
-                raise RuntimeError("adb forward scrcpy 端口失败")
-
-            ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
-            adb_exe = find_adb()
-            assert adb_exe is not None
-
-            # Clean up any prior orphan instance occupying this exact scid ONLY
-            if self._new_display:
-                kill_scrcpy_server(self._serial, scid=scid)
-
-            srv_args = [
-                ver,
-                f"scid={scid:08x}",
-                "cleanup=false",
-                "tunnel_forward=true",
-                "audio=false",
-                "control=true",
-                "video_codec=h264",
-                f"video_bit_rate={self._bitrate}",
-                f"max_fps={self._max_fps}",
-                f"max_size={self._max_size}",
-                "send_device_meta=true",
-                "send_stream_meta=true",
-                "send_frame_meta=true",
-            ]
-            if self._new_display:
-                # CRITICAL:
-                # 1. `flex_display=true` is REQUIRED by scrcpy-server v5.2 for live
-                #    TYPE_RESIZE_DISPLAY (21); without it NewDisplayCapture.requestResize()
-                #    throws IllegalStateException("Cannot resize a non-flex display") and
-                #    closes the socket immediately on window drag/maximize!
-                # 2. Keep `vd_system_decorations=false` so Android SystemUI does NOT attach
-                #    EdgeBackGestureHandler onto the VD (which breaks phone side-swipe back).
-                srv_args.extend([
-                    f"new_display={self._new_display}",
-                    "flex_display=true",
-                    "vd_destroy_content=true",
-                    "vd_system_decorations=false",
-                ])
-                if self._vd_name:
-                    srv_args.append(f"vd_name={self._vd_name}")
-                if self._lock_orientation:
-                    # Lock capture orientation to 0° so the virtual display is 100% controlled
-                    # by the PC window's WxH dimensions (never rotated by phone gyroscope!).
-                    srv_args.append("capture_orientation=@0")
-
-            # Wrap scrcpy-server in an on-device POSIX sh watchdog:
-            #  1. Instant self-destruct on stdin EOF (PC stop / crash / USB cable yank!)
-            #  2. Instant self-destruct when Android App writes a newer ANDROID_KILL_VD_MARKER
-            #  3. Removes ONLY its own per-scid jar & timestamp file on exit!
-            joined_args = " ".join(srv_args)
-            ts_file = f"/data/local/tmp/.sc_ts_{scid:08x}"
-            shell_script = (
-                f"KILL_FILE={ANDROID_KILL_VD_MARKER}; "
-                f"TS_FILE={ts_file}; "
-                f"JAR_FILE={remote_jar}; "
-                "touch \"$TS_FILE\" 2>/dev/null; "
-                f"CLASSPATH=\"$JAR_FILE\" app_process / com.genymobile.scrcpy.Server {joined_args} & "
-                "PID=$!; "
-                "( while kill -0 $PID 2>/dev/null; do "
-                "if [ -f \"$KILL_FILE\" ] && [ \"$KILL_FILE\" -nt \"$TS_FILE\" ]; then "
-                "kill -TERM $PID 2>/dev/null; sleep 0.3; kill -KILL $PID 2>/dev/null; "
-                "break; fi; sleep 0.5; done ) & "
-                "WPID=$!; "
-                "cat >/dev/null 2>&1; "
-                "kill -TERM $PID 2>/dev/null; sleep 0.25; kill -KILL $PID 2>/dev/null; "
-                "kill -TERM $WPID 2>/dev/null; "
-                "rm -f \"$TS_FILE\" \"$JAR_FILE\" 2>/dev/null; "
-                "wait $PID 2>/dev/null"
-            )
-            cmd = [adb_exe, "-s", self._serial, "shell", shell_script]
-            log.info(
-                "Starting scrcpy-server v%s on %s (scid=%08x port=%d new_display=%r start_app=%r)",
-                ver, self._serial, scid, self._local_port, self._new_display, self._start_app,
-            )
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            threading.Thread(
-                target=self._log_server, args=(self._proc,),
-                daemon=True, name="scrcpy-srv-log",
-            ).start()
-
-            # Connect video socket, then control socket
-            self._video_sock = self._connect_with_retry(self._local_port, expect_dummy=True)
-            self._ctrl_sock = self._connect_with_retry(self._local_port, expect_dummy=False)
-            # Clear connect timeout so an idle/static phone screen never times out!
-            self._video_sock.settimeout(None)
-            self._ctrl_sock.settimeout(5.0)
-
-            # scrcpy v5+ stream opening:
-            #   - 64 bytes device name (UTF-8, NUL-padded)
-            #   - 4 bytes codec_id (writeVideoHeader: 'h264' / 'h265' / 'av1')
-            # Dimensions arrive in 12-byte PACKET_FLAG_SESSION packets (bit 63 set).
-            name_raw = self._recv_exact(self._video_sock, 64)
-            self.device_name = self._app_title or name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-            (codec_id,) = struct.unpack(">I", self._recv_exact(self._video_sock, 4))
-            codec_name = "hevc" if codec_id == 0x68323635 else "h264"
-            log.info("scrcpy connected: device=%r codec=%s (0x%08x)",
-                     self.device_name, codec_name, codec_id)
-
-            # In App Continuity mode, launch the requested app directly onto the new virtual display!
-            if self._start_app:
-                self.send_start_app(self._start_app, force_restart=False)
-
-            ctx = av.CodecContext.create(codec_name, "r")
-            ctx.thread_type = "SLICE"
-
-            PACKET_FLAG_SESSION = 1 << 63
-            PACKET_FLAG_CONFIG = 1 << 62
-
-            config_buf = b""
-            decoded_frames = 0
-            decode_err_count = 0
             while not self._stop.is_set():
-                # Every scrcpy v5+ video message begins with a 12-byte header:
-                #  - Session Meta (bit 63 set): >III (flags, width, height), 0 payload bytes
-                #  - Frame/Config (bit 63 clear): >QI (pts_flags, pkt_size), pkt_size payload bytes
-                hdr = self._recv_exact(self._video_sock, 12)
-                pts_flags, word2 = struct.unpack(">QI", hdr)
-                if pts_flags & PACKET_FLAG_SESSION:
-                    flags32, w, h = struct.unpack(">III", hdr)
-                    self.video_w = max(1, min(8192, int(w)))
-                    self.video_h = max(1, min(8192, int(h)))
-                    log.info("scrcpy session meta: %dx%d (reset=%s)",
-                             self.video_w, self.video_h, bool(flags32 & 1))
-                    if flags32 & 1:
-                        config_buf = b""
-                        ctx = av.CodecContext.create(codec_name, "r")
-                        ctx.thread_type = "SLICE"
-                    if self._on_meta:
-                        self._on_meta(self.device_name, self.video_w, self.video_h)
-                    continue
-
-                pkt_size = word2
-                if pkt_size == 0 or pkt_size > 16 * 1024 * 1024:
-                    continue
-                payload = self._recv_exact(self._video_sock, pkt_size)
-                is_config = bool(pts_flags & PACKET_FLAG_CONFIG)
-                if is_config:
-                    config_buf = payload
-                    continue
-                # Prepend cached SPS/PPS on IDR/first frame; decode directly without
-                # ctx.parse() so single-frame MediaCodec AUs never stall in parser buffer.
-                is_key = bool(pts_flags & (1 << 61))
-                data = (config_buf + payload) if (config_buf and (decoded_frames == 0 or is_key)) else payload
+                attempt += 1
                 try:
-                    pkt = av.Packet(data)
-                    for frame in ctx.decode(pkt):
-                        rgb = video_frame_to_rgb24(frame)
-                        fh, fw = rgb.shape[0], rgb.shape[1]
-                        decoded_frames += 1
-                        if decoded_frames == 1:
-                            log.info("scrcpy first video frame decoded: %dx%d", fw, fh)
-                        if (fw, fh) != (self.video_w, self.video_h):
-                            self.video_w, self.video_h = fw, fh
-                            if self._on_meta:
-                                self._on_meta(self.device_name, fw, fh)
-                        self._on_frame(rgb, fw, fh)
-                except Exception as dec_err:
-                    decode_err_count += 1
-                    if decode_err_count <= 5 or decode_err_count % 60 == 0:
-                        log.warning("scrcpy decode/render frame err (#%d): %s", decode_err_count, dec_err)
+                    self._run_once(attempt)
+                    return
+                except ConnectionError as exc:
+                    if self._stop.is_set() or attempt >= max_attempts:
+                        raise
+                    log.warning(
+                        "scrcpy main mirror socket closed (%s); reconnecting automatically (%d/%d)…",
+                        exc, attempt, max_attempts - 1,
+                    )
+                    self._close_attempt_resources()
+                    time.sleep(0.3)
         except Exception as exc:
             if not self._stop.is_set():
                 log.error("scrcpy session failed: %s", exc)
@@ -655,6 +502,165 @@ class ScrcpyHost:
                     self._on_error(str(exc))
         finally:
             self.stop()
+
+    def _run_once(self, attempt: int = 1) -> None:
+        scid = (self._scid + ((attempt - 1) * 0x100)) & 0x7FFFFFFF
+        # CRITICAL: Push to a per-scid jar path + cleanup=false so launching a
+        # continuity window NEVER overwrites/truncates the jar currently mmapped
+        # by the running main scrcpy-server process (which causes SIGBUS / socket closed)!
+        remote_jar = f"/data/local/tmp/scrcpy-server_{scid:08x}.jar"
+        if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), remote_jar):
+            raise RuntimeError("adb push scrcpy-server 失败")
+
+        socket_name = f"localabstract:scrcpy_{scid:08x}"
+        if not setup_forward(self._serial, self._local_port, socket_name):
+            raise RuntimeError("adb forward scrcpy 端口失败")
+
+        ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
+        adb_exe = find_adb()
+        assert adb_exe is not None
+
+        srv_args = [
+            ver,
+            f"scid={scid:08x}",
+            "cleanup=false",
+            "tunnel_forward=true",
+            "audio=false",
+            "control=true",
+            "video_codec=h264",
+            f"video_bit_rate={self._bitrate}",
+            f"max_fps={self._max_fps}",
+            f"max_size={self._max_size}",
+            "send_device_meta=true",
+            "send_stream_meta=true",
+            "send_frame_meta=true",
+        ]
+        if self._new_display:
+            # CRITICAL:
+            # 1. `flex_display=true` is REQUIRED by scrcpy-server v5.2 for live
+            #    TYPE_RESIZE_DISPLAY (21); without it NewDisplayCapture.requestResize()
+            #    throws IllegalStateException("Cannot resize a non-flex display") and
+            #    closes the socket immediately on window drag/maximize!
+            # 2. Keep `vd_system_decorations=false` so Android SystemUI does NOT attach
+            #    EdgeBackGestureHandler onto the VD (which breaks side-swipe back).
+            srv_args.extend([
+                f"new_display={self._new_display}",
+                "flex_display=true",
+                "vd_destroy_content=true",
+                "vd_system_decorations=false",
+            ])
+            if self._vd_name:
+                srv_args.append(f"vd_name={self._vd_name}")
+            if self._lock_orientation:
+                srv_args.append("capture_orientation=@0")
+
+        joined_args = " ".join(srv_args)
+        ts_file = f"/data/local/tmp/.sc_ts_{scid:08x}"
+        shell_script = (
+            f"KILL_FILE={ANDROID_KILL_VD_MARKER}; "
+            f"TS_FILE={ts_file}; "
+            f"JAR_FILE={remote_jar}; "
+            "touch \"$TS_FILE\" 2>/dev/null; "
+            f"CLASSPATH=\"$JAR_FILE\" app_process / com.genymobile.scrcpy.Server {joined_args} & "
+            "PID=$!; "
+            "( while kill -0 $PID 2>/dev/null; do "
+            "if [ -f \"$KILL_FILE\" ] && [ \"$KILL_FILE\" -nt \"$TS_FILE\" ]; then "
+            "kill -TERM $PID 2>/dev/null; sleep 0.3; kill -KILL $PID 2>/dev/null; "
+            "break; fi; sleep 0.5; done ) & "
+            "WPID=$!; "
+            "cat >/dev/null 2>&1; "
+            "kill -TERM $PID 2>/dev/null; sleep 0.25; kill -KILL $PID 2>/dev/null; "
+            "kill -TERM $WPID 2>/dev/null; "
+            "rm -f \"$TS_FILE\" \"$JAR_FILE\" 2>/dev/null; "
+            "wait $PID 2>/dev/null"
+        )
+        cmd = [adb_exe, "-s", self._serial, "shell", shell_script]
+        log.info(
+            "Starting scrcpy-server v%s on %s (scid=%08x port=%d new_display=%r start_app=%r)",
+            ver, self._serial, scid, self._local_port, self._new_display, self._start_app,
+        )
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        threading.Thread(
+            target=self._log_server, args=(self._proc, f"{scid:08x}"),
+            daemon=True, name="scrcpy-srv-log",
+        ).start()
+
+        # Connect video socket, then control socket
+        self._video_sock = self._connect_with_retry(self._local_port, expect_dummy=True)
+        self._ctrl_sock = self._connect_with_retry(self._local_port, expect_dummy=False)
+        self._video_sock.settimeout(None)
+        self._ctrl_sock.settimeout(5.0)
+
+        name_raw = self._recv_exact(self._video_sock, 64)
+        self.device_name = self._app_title or name_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        (codec_id,) = struct.unpack(">I", self._recv_exact(self._video_sock, 4))
+        codec_name = "hevc" if codec_id == 0x68323635 else "h264"
+        log.info("scrcpy connected: device=%r codec=%s (0x%08x)",
+                 self.device_name, codec_name, codec_id)
+
+        if self._start_app:
+            self.send_start_app(self._start_app, force_restart=False)
+
+        ctx = av.CodecContext.create(codec_name, "r")
+        ctx.thread_type = "SLICE"
+
+        PACKET_FLAG_SESSION = 1 << 63
+        PACKET_FLAG_CONFIG = 1 << 62
+
+        config_buf = b""
+        decoded_frames = 0
+        decode_err_count = 0
+        while not self._stop.is_set():
+            hdr = self._recv_exact(self._video_sock, 12)
+            pts_flags, word2 = struct.unpack(">QI", hdr)
+            if pts_flags & PACKET_FLAG_SESSION:
+                flags32, w, h = struct.unpack(">III", hdr)
+                self.video_w = max(1, min(8192, int(w)))
+                self.video_h = max(1, min(8192, int(h)))
+                log.info("scrcpy session meta: %dx%d (reset=%s)",
+                         self.video_w, self.video_h, bool(flags32 & 1))
+                if flags32 & 1:
+                    config_buf = b""
+                    ctx = av.CodecContext.create(codec_name, "r")
+                    ctx.thread_type = "SLICE"
+                if self._on_meta:
+                    self._on_meta(self.device_name, self.video_w, self.video_h)
+                continue
+
+            pkt_size = word2
+            if pkt_size == 0 or pkt_size > 16 * 1024 * 1024:
+                continue
+            payload = self._recv_exact(self._video_sock, pkt_size)
+            is_config = bool(pts_flags & PACKET_FLAG_CONFIG)
+            if is_config:
+                config_buf = payload
+                continue
+            is_key = bool(pts_flags & (1 << 61))
+            data = (config_buf + payload) if (config_buf and (decoded_frames == 0 or is_key)) else payload
+            try:
+                pkt = av.Packet(data)
+                for frame in ctx.decode(pkt):
+                    rgb = video_frame_to_rgb24(frame)
+                    fh, fw = rgb.shape[0], rgb.shape[1]
+                    decoded_frames += 1
+                    if decoded_frames == 1:
+                        log.info("scrcpy first video frame decoded: %dx%d", fw, fh)
+                    if (fw, fh) != (self.video_w, self.video_h):
+                        self.video_w, self.video_h = fw, fh
+                        if self._on_meta:
+                            self._on_meta(self.device_name, fw, fh)
+                    self._on_frame(rgb, fw, fh)
+            except Exception as dec_err:
+                decode_err_count += 1
+                if decode_err_count <= 5 or decode_err_count % 60 == 0:
+                    log.warning("scrcpy decode/render frame err (#%d): %s", decode_err_count, dec_err)
 
     def _connect_with_retry(self, port: int, expect_dummy: bool) -> socket.socket:
         deadline = time.monotonic() + 8.0
@@ -688,13 +694,14 @@ class ScrcpyHost:
         return bytes(buf)
 
     @staticmethod
-    def _log_server(proc: subprocess.Popen) -> None:
+    def _log_server(proc: subprocess.Popen, tag: str = "") -> None:
         if proc.stdout is None:
             return
+        prefix = f"[scrcpy-server:{tag}]" if tag else "[scrcpy-server]"
         for line in proc.stdout:
             s = line.strip()
             if s:
-                log.info("[scrcpy-server] %s", s)
+                log.info("%s %s", prefix, s)
 
 
 class ScrcpyUhidKeyboard:

@@ -11,10 +11,17 @@ import threading
 import time
 from ctypes import wintypes
 
-from adb import inject_android_keycode, inject_android_swipe, inject_android_tap
+from adb import (
+    SCREENCONNECT_IME_ID,
+    get_android_default_ime,
+    inject_android_keycode,
+    inject_android_swipe,
+    inject_android_tap,
+    set_android_default_ime,
+)
 from models import ImeMode
 from streaming.scrcpy_host import ScrcpyUhidKeyboard
-from virtual_display import VirtualDisplaySession
+from virtual_display import VirtualDisplaySession, set_display_dpi_scale
 from .share_window_tracker import ShareWindowTracker
 
 log = logging.getLogger("screenconnect.share")
@@ -143,6 +150,7 @@ class ShareController:
         # whichever device LAST gained input focus owns the keyboard exclusively!
         self._input_owner: str = "windows"
         self._last_win_focus_sig: tuple[int, int, int, bool, bool] = (0, 0, 0, False, False)
+        self._last_synced_ime_mode: str = ""
         self._cursor_x = 0.0
         self._cursor_y = 0.0
         self._left_down = False
@@ -193,7 +201,8 @@ class ShareController:
         self._stop_session()
 
         x, y = self._placement()
-        session = VirtualDisplaySession(width=w, height=h, hz=_VDD_HZ, x=x, y=y)
+        target_hz = max(24, int(getattr(self._settings, "vdd_fps", _VDD_HZ) or _VDD_HZ))
+        session = VirtualDisplaySession(width=w, height=h, hz=target_hz, x=x, y=y)
         try:
             dev = session.start()
         except Exception as exc:
@@ -203,6 +212,10 @@ class ShareController:
                 self._on_error(f"共享模式创建虚拟屏失败：{exc}")
             return False
 
+        dpi = int(getattr(self._settings, "pc_to_android_dpi", 0) or 0)
+        if dpi > 0 and dev.device_name:
+            set_display_dpi_scale(dev.device_name, dpi)
+
         self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
         self._refresh_monitor_index()
@@ -210,6 +223,7 @@ class ShareController:
                  dev.x, dev.y, dev.width, dev.height, self._vdd_monitor)
         # Start streaming any Windows apps dragged onto the virtual screen
         self._tracker.start(self._vdd_rect)
+        self._sync_android_default_ime(entering=True)
         self._sync_uhid_keyboard()
         self._sync_cross_state()
         self._start_cursor_poller()
@@ -218,6 +232,7 @@ class ShareController:
     def leave(self) -> None:
         self._stop_cursor_poller()
         self._stop_uhid_keyboard()
+        self._restore_android_default_ime()
         if self._on_tablet:
             self._host.send_json({"t": "cross", "to": "pc"})
         self._tracker.stop()
@@ -643,8 +658,55 @@ class ShareController:
             return
         self._host.send_json({"t": "vkey", "name": name, "text": "", "down": True})
 
+    def _sync_android_default_ime(self, entering: bool = False) -> None:
+        """Auto-switch Android default IME via ADB when toggling Win IME <-> Android IME,
+        saving and restoring the user's original 3rd-party Android IME automatically."""
+        if self._vdd is None:
+            return
+        mode = self._settings.ime_mode
+        if not entering and mode == self._last_synced_ime_mode:
+            return
+        self._last_synced_ime_mode = mode
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        if not serial:
+            return
+
+        def work() -> None:
+            if mode == ImeMode.WINDOWS.value:
+                cur = get_android_default_ime(serial)
+                if cur and cur != SCREENCONNECT_IME_ID and not cur.startswith("com.screenconnect.client/"):
+                    self._settings.android_prev_ime = cur
+                    self._settings.save()
+                    log.info("share IME: saved original Android default IME = %s", cur)
+                if cur != SCREENCONNECT_IME_ID:
+                    set_android_default_ime(serial, SCREENCONNECT_IME_ID)
+            else:
+                prev = (self._settings.android_prev_ime or "").strip()
+                if prev and prev != SCREENCONNECT_IME_ID:
+                    cur = get_android_default_ime(serial)
+                    if cur == SCREENCONNECT_IME_ID or cur.startswith("com.screenconnect.client/"):
+                        set_android_default_ime(serial, prev)
+
+        threading.Thread(target=work, daemon=True, name="share-ime-switch").start()
+
+    def _restore_android_default_ime(self) -> None:
+        """Restore the user's original 3rd-party Android IME when leaving Share Mode."""
+        self._last_synced_ime_mode = ""
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        prev = (self._settings.android_prev_ime or "").strip()
+        if not serial or not prev or prev == SCREENCONNECT_IME_ID:
+            return
+
+        def work() -> None:
+            cur = get_android_default_ime(serial)
+            if cur == SCREENCONNECT_IME_ID or cur.startswith("com.screenconnect.client/"):
+                set_android_default_ime(serial, prev)
+
+        threading.Thread(target=work, daemon=True, name="share-ime-restore").start()
+
     # ---- internals ----------------------------------------------------------
     def _update_ime_proxy(self) -> None:
+        self._sync_android_default_ime()
         self._sync_uhid_keyboard()
         if not self._on_ime_proxy_toggle:
             return

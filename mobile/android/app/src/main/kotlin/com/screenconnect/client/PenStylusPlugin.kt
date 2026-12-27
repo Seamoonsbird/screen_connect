@@ -128,4 +128,18 @@ object PenStylusPlugin {
         payload.put("events", arr)
         runCatching { sink.success(payload.toString()) }
     }
+
+    /** Forward mouse wheel scroll events (`ACTION_SCROLL`) in PC Mirror / Extend modes. */
+    fun onGenericMotionEvent(ev: MotionEvent, sink: EventChannel.EventSink?): Boolean {
+        if (sink == null || ev.actionMasked != MotionEvent.ACTION_SCROLL) return false
+        val vscroll = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        if (vscroll == 0f) return false
+        val dy = (vscroll * 120f).toInt()
+        if (dy == 0) return false
+        val payload = JSONObject().apply {
+            put("wheel", dy)
+        }
+        runCatching { sink.success(payload.toString()) }
+        return true
+    }
 }

@@ -67,10 +67,10 @@ class ConnPage(QWidget):
     )
     MODE_HINTS = {
         Mode.CLOSED: "关闭：停止所有串流与虚拟屏（保持控制连接）",
-        Mode.PHONE_MIRROR: "手机镜像：将安卓画面投到 PC 置顶窗口，底部常驻返回/主页/多任务三大金刚键",
-        Mode.PC_MIRROR: "电脑镜像：将选中的 PC 显示器按原始比例投屏到安卓，支持手写笔与触控",
-        Mode.EXTEND: "拓展：创建与安卓同分辨率的 Parsec 虚拟屏并投屏，安卓旋转时同步旋转虚拟屏",
-        Mode.SHARE: "共享：鼠标滑入虚拟屏穿透操控安卓，拖入虚拟屏的 Win 窗口在安卓悬浮展示，支持同步旋转",
+        Mode.PHONE_MIRROR: "安卓设备镜像：将安卓设备画面投到 PC 无边框窗口，支持顶部「↗ 新窗口打开」流转",
+        Mode.PC_MIRROR: "电脑镜像：将选中的 PC 显示器按原始比例投屏到安卓设备，支持手写笔、触控与滚轮",
+        Mode.EXTEND: "拓展：创建自适应比例的 Parsec 虚拟屏并投屏到安卓设备，旋转时同步旋转虚拟屏",
+        Mode.SHARE: "共享：鼠标滑入虚拟屏穿透操控安卓设备，拖入虚拟屏的 Win 窗口悬浮展示，支持双端焦点互斥",
     }
 
     def __init__(self, win) -> None:
@@ -109,7 +109,7 @@ class ConnPage(QWidget):
 
         self.mode = SegmentedWidget(mode_card)
         self.mode.addItem(Mode.CLOSED.value, "关闭", icon=FluentIcon.POWER_BUTTON)
-        self.mode.addItem(Mode.PHONE_MIRROR.value, "手机镜像", icon=FluentIcon.PHONE)
+        self.mode.addItem(Mode.PHONE_MIRROR.value, "安卓镜像", icon=FluentIcon.PHONE)
         self.mode.addItem(Mode.PC_MIRROR.value, "电脑镜像", icon=FluentIcon.VIEW)
         self.mode.addItem(Mode.EXTEND.value, "拓展", icon=FluentIcon.LAYOUT)
         self.mode.addItem(Mode.SHARE.value, "共享", icon=FluentIcon.SHARE)
@@ -154,7 +154,7 @@ class ConnPage(QWidget):
         ml.addWidget(self.proto_box)
 
         # PC Mirror display selector (ComboBox, shown in pc_mirror mode)
-        self.mon_label = BodyLabel("选择要镜像到安卓的电脑屏幕:", mode_card)
+        self.mon_label = BodyLabel("选择要镜像到安卓设备的电脑屏幕:", mode_card)
         self.mon_label.setVisible(False)
         ml.addWidget(self.mon_label)
         mon_row = QHBoxLayout()
@@ -204,7 +204,7 @@ class ConnPage(QWidget):
 
         ul.addWidget(BodyLabel(
             "PC 自动为控制端口 (8765) 与串流端口建立 adb reverse 隧道，"
-            "安卓端连接 127.0.0.1 即可免配置使用；手机镜像模式复用同一 ADB 通道。",
+            "安卓设备连接 127.0.0.1 即可免配置使用；安卓镜像模式复用同一 ADB 通道。",
             usb_card,
         ))
         layout.addWidget(usb_card)
@@ -300,12 +300,12 @@ class ConnPage(QWidget):
 
     def _update_mode_protocol_visibility(self, mode: Mode) -> None:
         if mode in (Mode.PC_MIRROR, Mode.EXTEND):
-            self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓）：")
+            self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓设备）：")
             self.pc_proto_seg.setVisible(True)
             self.phone_proto_seg.setVisible(False)
             self.proto_box.setVisible(True)
         elif mode == Mode.PHONE_MIRROR:
-            self.proto_title_lbl.setText("选择投屏方式（安卓 → 电脑）：")
+            self.proto_title_lbl.setText("选择投屏方式（安卓设备 → 电脑）：")
             self.pc_proto_seg.setVisible(False)
             self.phone_proto_seg.setVisible(True)
             self.proto_box.setVisible(True)
