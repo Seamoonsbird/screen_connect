@@ -148,6 +148,7 @@ class _PhoneCanvas(QWidget):
         self._ws_sender: Callable[[dict], None] | None = None
         self._on_input: Callable[[str], None] | None = None
         self._placeholder = "正在连接安卓手机画面…"
+        self._lock_overlay_text: str = ""
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -165,6 +166,11 @@ class _PhoneCanvas(QWidget):
     def set_placeholder(self, text: str) -> None:
         self._placeholder = text
         self.update()
+
+    def set_lock_overlay(self, text: str) -> None:
+        if text != self._lock_overlay_text:
+            self._lock_overlay_text = text
+            self.update()
 
     def update_image(self, image: QImage) -> None:
         self._image = image
@@ -196,6 +202,19 @@ class _PhoneCanvas(QWidget):
         self._draw_rect = QRect(dx, dy, dw, dh)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.drawImage(self._draw_rect, img)
+        if self._lock_overlay_text:
+            from PySide6.QtGui import QColor, QFont
+            p.fillRect(self.rect(), QColor(0, 0, 0, 175))
+            font = QFont(p.font())
+            font.setPointSize(11)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(QColor(240, 240, 240))
+            p.drawText(
+                self.rect().adjusted(24, 24, -24, -24),
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._lock_overlay_text,
+            )
 
     def _to_norm(self, pos) -> tuple[float, float] | None:
         r = self._draw_rect
@@ -563,9 +582,20 @@ class PhoneMirrorWindow(QWidget):
             msg = str(data.get("msg", "投屏启动失败"))
             self._title_lbl.setText(f"原生投屏错误：{msg[:40]}")
 
+    def set_device_lock_state(self, locked: bool, screen_on: bool = True) -> None:
+        """Display an in-frame hint inside the stream canvas when the phone is locked/screen-off
+        (no popup dialog!). Automatically clears as soon as the phone is unlocked."""
+        if not screen_on:
+            self._canvas.set_lock_overlay("🔒 手机已息屏\n请在手机上亮屏并解锁以恢复画面")
+        elif locked:
+            self._canvas.set_lock_overlay("🔒 手机已锁屏\n请在手机上解锁以恢复画面")
+        else:
+            self._canvas.set_lock_overlay("")
+
     def stop_mirror(self) -> None:
         self._resize_timer.stop()
         self._follow_window_aspect = False
+        self._canvas.set_lock_overlay("")
         host, self._scrcpy = self._scrcpy, None
         dec, self._cast_decoder = self._cast_decoder, None
         self._ws_sender = None
@@ -621,14 +651,15 @@ class PhoneMirrorWindow(QWidget):
             self._follow_window_aspect
             and self._scrcpy is not None
             and not self._autofit_in_progress
+            and not self.isMinimized()
             and self.isVisible()
         ):
             self._resize_timer.start()
 
     def _apply_window_aspect_to_vd(self) -> None:
-        """Resize Android Virtual Display live to match the PC window's dragged aspect ratio,
-        anchored to the selected resolution tier's short edge (e.g. 720p / 1080p / 1440p)."""
-        if not self._follow_window_aspect or self._scrcpy is None:
+        """Resize Android Virtual Display live to match the PC window's dragged/maximized
+        aspect ratio, anchored to the selected resolution tier's short edge."""
+        if not self._follow_window_aspect or self._scrcpy is None or self.isMinimized():
             return
         cw = max(120, self._canvas.width())
         ch = max(120, self._canvas.height())
@@ -639,12 +670,18 @@ class PhoneMirrorWindow(QWidget):
         else:
             tw = short_edge
             th = int(round(short_edge * (ch / cw)))
-        tw = max(360, min(3840, (tw // 8) * 8))
-        th = max(360, min(3840, (th // 8) * 8))
+        # Keep both edges within hardware H.264 encoder limits (max 2560, multiples of 8)
+        max_edge = 2560
+        if max(tw, th) > max_edge:
+            ratio = max_edge / max(tw, th)
+            tw = int(round(tw * ratio))
+            th = int(round(th * ratio))
+        tw = max(360, min(max_edge, (tw // 8) * 8))
+        th = max(360, min(max_edge, (th // 8) * 8))
         if (tw, th) == self._last_requested_vd_size or (tw, th) == self._last_video_size:
             return
         self._last_requested_vd_size = (tw, th)
-        # Prevent incoming session meta from snapping the user's dragged window back!
+        # Prevent incoming session meta from snapping the user's dragged/maximized window back!
         self._suppress_autofit_until = time.monotonic() + 2.5
         self._scrcpy.send_resize_display(tw, th)
 

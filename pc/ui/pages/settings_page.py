@@ -218,8 +218,8 @@ class SettingsPage(QWidget):
 
         sl.addWidget(BodyLabel("共享模式输入方案 (IME · 支持运行中热切换)", misc_card))
         self.ime_combo = ComboBox(misc_card)
-        self.ime_combo.addItem("安卓端输入法（推荐 · 物理按键直传，保持手机默认输入法）", userData=ImeMode.ANDROID.value)
-        self.ime_combo.addItem("Windows 端顶部悬浮输入条（安卓唤起输入时自动显示，不抢焦点）", userData=ImeMode.WINDOWS.value)
+        self.ime_combo.addItem("安卓端输入法（推荐 · UHID 虚拟物理键盘，直接驱动三方拼音输入法）", userData=ImeMode.ANDROID.value)
+        self.ime_combo.addItem("Windows 端顶部悬浮输入条（实时同步安卓输入框，不抢焦点）", userData=ImeMode.WINDOWS.value)
         self.ime_combo.currentIndexChanged.connect(self._on_ime_mode_changed)
         sl.addWidget(self.ime_combo)
 

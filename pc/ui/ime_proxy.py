@@ -231,8 +231,8 @@ class WindowsImeProxyWindow(QWidget):
         if not text:
             return
         self._on_commit(text)
-        # Optimistically append to local preview until Android echoes back
-        self.update_android_text(self._android_text + text)
+        # Do NOT append locally into a stale cache — Android echoes the real-time
+        # EditText content back immediately via InputConnection / Accessibility!
 
     def _handle_special(self, name: str) -> None:
         if name == "Escape":

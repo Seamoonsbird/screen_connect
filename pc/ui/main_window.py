@@ -16,6 +16,7 @@ from qfluentwidgets import FluentIcon, FluentWindow, InfoBar
 
 from adb import (
     connect_wireless,
+    get_device_screen_state,
     get_foreground_package,
     list_devices,
     remove_all_reverse,
@@ -56,6 +57,7 @@ class _UiRelay(QObject):
     ime_proxy_toggle = Signal(bool, str)
     wireless_adb_done = Signal(bool, str)
     continuity_app_detected = Signal(str, str)  # (serial, package_or_empty)
+    adb_screen_state = Signal(bool, bool)       # (locked, screen_on) fallback poll
 
 
 class MainWindow(FluentWindow):
@@ -80,6 +82,7 @@ class MainWindow(FluentWindow):
         self._relay.ime_proxy_toggle.connect(self._toggle_ime_proxy)
         self._relay.wireless_adb_done.connect(self._on_wireless_adb_done)
         self._relay.continuity_app_detected.connect(self._on_continuity_app_detected)
+        self._relay.adb_screen_state.connect(self._on_device_screen_state)
 
         self.share = ShareController(
             self.host,
@@ -118,6 +121,10 @@ class MainWindow(FluentWindow):
         self._host_started = False
         self._usb_serial: str | None = None
         self._usb_busy = False
+        self._phone_locked = False
+        self._phone_screen_on = True
+        self._last_ws_screen_state_ts = 0.0
+        self._adb_lock_poll_busy = False
         self._mode: Mode = Mode.CLOSED
         self._tablet_w: int = 0
         self._tablet_h: int = 0
@@ -182,6 +189,13 @@ class MainWindow(FluentWindow):
         self.host.phone_cast_requested.connect(self._on_phone_source_switch)
         self.host.inject_fallback.connect(self.share.handle_inject_fallback)
         self.host.cleanup_android_vd.connect(self._on_cleanup_android_vd)
+        self.host.screen_state_reported.connect(self._on_ws_screen_state)
+
+        # Gentle ADB lockscreen poll fallback (only runs in phone_mirror when WS isn't reporting)
+        self._lock_poll_timer = QTimer(self)
+        self._lock_poll_timer.setInterval(1800)
+        self._lock_poll_timer.timeout.connect(self._poll_phone_lock_via_adb)
+        self._lock_poll_timer.start()
 
         # Periodic USB/ADB poll
         self._usb_timer = QTimer(self)
@@ -508,6 +522,7 @@ class MainWindow(FluentWindow):
             self._close_all_continuity_windows()
             max_sz = self._resolve_phone_mirror_max_size() or max(self._tablet_w, self._tablet_h, 1920)
             self._phone_win.start_android_cast(self.host.send_json)
+            self._phone_win.set_device_lock_state(self._phone_locked, self._phone_screen_on)
             self.host.send_json({
                 "t": "phone_cast",
                 "action": "start",
@@ -534,6 +549,38 @@ class MainWindow(FluentWindow):
             local_port=27183,
             scid=0x1A2B3C4D,
         )
+        self._phone_win.set_device_lock_state(self._phone_locked, self._phone_screen_on)
+
+    def _on_ws_screen_state(self, locked: bool, screen_on: bool) -> None:
+        self._last_ws_screen_state_ts = time.monotonic()
+        self._on_device_screen_state(locked, screen_on)
+
+    def _on_device_screen_state(self, locked: bool, screen_on: bool) -> None:
+        self._phone_locked = locked
+        self._phone_screen_on = screen_on
+        if self._mode == Mode.PHONE_MIRROR:
+            self._phone_win.set_device_lock_state(locked, screen_on)
+
+    def _poll_phone_lock_via_adb(self) -> None:
+        """Pure-ADB lockscreen fallback when Phone Mirror is active without fresh WS events."""
+        if self._mode != Mode.PHONE_MIRROR or self._adb_lock_poll_busy:
+            return
+        if self._connected and (time.monotonic() - self._last_ws_screen_state_ts) < 12.0:
+            return
+        serial = self._usb_serial
+        if not serial:
+            return
+        self._adb_lock_poll_busy = True
+
+        def work() -> None:
+            try:
+                st = get_device_screen_state(serial)
+                if st is not None:
+                    self._relay.adb_screen_state.emit(st[0], st[1])
+            finally:
+                self._adb_lock_poll_busy = False
+
+        threading.Thread(target=work, daemon=True, name="adb-lock-poll").start()
 
     def _on_phone_source_switch(self, source: str) -> None:
         if source == "app_cast":
@@ -1097,7 +1144,8 @@ class MainWindow(FluentWindow):
 
     def _on_key_event(self, name: str, text: str, down: bool) -> None:
         if self._mode == Mode.SHARE:
-            self._input_counts["keyboard"] += 1
+            if down:
+                self._input_counts["keyboard"] += 1
             self.share.on_key(name, text, down)
 
     def showEvent(self, event) -> None:

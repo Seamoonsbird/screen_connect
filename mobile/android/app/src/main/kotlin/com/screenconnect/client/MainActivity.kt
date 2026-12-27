@@ -77,14 +77,19 @@ class MainActivity : FlutterActivity() {
                 }
             })
 
-        // Background-safe orientation monitor (fires in foreground AND background!)
+        // Background-safe orientation & lockscreen monitor (fires in foreground AND background!)
         orientationChannel = MethodChannel(messenger, "screenconnect/orientation").apply {
             setMethodCallHandler { call, result ->
-                if (call.method == "getMetrics") {
-                    val g = OrientationMonitor.currentGeometry()
-                    result.success(mapOf("w" to g.width, "h" to g.height, "rotation" to g.rotationDeg))
-                } else {
-                    result.notImplemented()
+                when (call.method) {
+                    "getMetrics" -> {
+                        val g = OrientationMonitor.currentGeometry()
+                        result.success(mapOf("w" to g.width, "h" to g.height, "rotation" to g.rotationDeg))
+                    }
+                    "getScreenState" -> {
+                        val st = OrientationMonitor.currentScreenState()
+                        result.success(mapOf("locked" to st.locked, "screenOn" to st.screenOn))
+                    }
+                    else -> result.notImplemented()
                 }
             }
         }
@@ -94,6 +99,16 @@ class MainActivity : FlutterActivity() {
                     orientationChannel?.invokeMethod(
                         "changed",
                         mapOf("w" to geo.width, "h" to geo.height, "rotation" to geo.rotationDeg),
+                    )
+                }
+            }
+        }
+        OrientationMonitor.setScreenStateListener { st ->
+            runOnUiThread {
+                runCatching {
+                    orientationChannel?.invokeMethod(
+                        "screenState",
+                        mapOf("locked" to st.locked, "screenOn" to st.screenOn),
                     )
                 }
             }
@@ -349,6 +364,17 @@ class MainActivity : FlutterActivity() {
                     }
                     "action" -> {
                         ScreenConnectInjector.get(this).imeAction(call.argument<Int>("action") ?: 0)
+                        result.success(true)
+                    }
+                    "isDefaultImeSelf" -> {
+                        val defIme = runCatching {
+                            Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: ""
+                        }.getOrDefault("")
+                        result.success(defIme.startsWith("$packageName/"))
+                    }
+                    "showImePicker" -> {
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showInputMethodPicker()
                         result.success(true)
                     }
                     else -> result.notImplemented()

@@ -43,6 +43,7 @@ class WsServer(QObject):
     phone_cast_requested = Signal(str)     # "scrcpy" | "android_cast"
     inject_fallback = Signal(dict)         # ADB touch/nav fallback when A11y unbound
     cleanup_android_vd = Signal()          # Android requested force-closing its VirtualDisplay
+    screen_state_reported = Signal(bool, bool)  # (locked, screen_on) from Android Keyguard/Power
 
     def __init__(self, port: int = 8765) -> None:
         super().__init__()
@@ -165,6 +166,11 @@ class WsServer(QObject):
             self.inject_fallback.emit(data)
         elif t == "cleanup_android_vd":
             self.cleanup_android_vd.emit()
+        elif t == "screen_state":
+            self.screen_state_reported.emit(
+                bool(data.get("locked", False)),
+                bool(data.get("screenOn", True)),
+            )
         elif t == "pong":
             pass
         else:

@@ -1,33 +1,41 @@
 package com.screenconnect.client
 
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
 
 /**
- * Background-safe auto-rotation monitor registered on Application context.
+ * Background-safe auto-rotation & lockscreen/screen-power monitor registered on Application context.
  *
  * Unlike Activity.onConfigurationChanged (which stops firing when the app is
- * backgrounded in Share Mode), DisplayManager.DisplayListener fires whenever
- * the device rotates — even while ScreenConnect runs in the background!
+ * backgrounded in Share Mode), DisplayManager.DisplayListener + BroadcastReceiver
+ * fire whenever the device rotates, locks, unlocks, or turns the screen on/off!
  */
 object OrientationMonitor {
     private const val TAG = "SC.Orientation"
 
     data class DisplayGeometry(val width: Int, val height: Int, val rotationDeg: Int)
+    data class ScreenState(val locked: Boolean, val screenOn: Boolean)
 
     private var appContext: Context? = null
     private var displayManager: DisplayManager? = null
     private var lastReported: DisplayGeometry? = null
+    private var lastScreenState: ScreenState? = null
     private var listener: ((DisplayGeometry) -> Unit)? = null
+    private var screenStateListener: ((ScreenState) -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var started = false
 
@@ -37,7 +45,14 @@ object OrientationMonitor {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == Display.DEFAULT_DISPLAY) {
                 dispatchIfChanged()
+                dispatchScreenStateIfChanged()
             }
+        }
+    }
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            dispatchScreenStateIfChanged(force = true)
         }
     }
 
@@ -55,12 +70,49 @@ object OrientationMonitor {
         displayManager = appContext?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
         appContext?.registerComponentCallbacks(configCallbacks)
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext?.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appContext?.registerReceiver(screenReceiver, filter)
+            }
+        }
         lastReported = readGeometry()
-        Log.i(TAG, "started: initial=${lastReported}")
+        lastScreenState = currentScreenState()
+        Log.i(TAG, "started: initial=${lastReported} screen=${lastScreenState}")
     }
 
     fun setListener(cb: ((DisplayGeometry) -> Unit)?) {
         listener = cb
+    }
+
+    fun setScreenStateListener(cb: ((ScreenState) -> Unit)?) {
+        screenStateListener = cb
+    }
+
+    fun currentScreenState(): ScreenState {
+        val ctx = appContext ?: return ScreenState(locked = false, screenOn = true)
+        val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val locked = runCatching { km?.isKeyguardLocked == true }.getOrDefault(false)
+        val screenOn = runCatching { pm?.isInteractive != false }.getOrDefault(true)
+        return ScreenState(locked = locked, screenOn = screenOn)
+    }
+
+    fun dispatchScreenStateIfChanged(force: Boolean = false) {
+        mainHandler.postDelayed({
+            val st = currentScreenState()
+            if (force || st != lastScreenState) {
+                lastScreenState = st
+                NativeLogBridge.info("SCREEN", "屏幕/锁屏状态变化", "locked=${st.locked} screenOn=${st.screenOn}")
+                screenStateListener?.invoke(st)
+            }
+        }, 120L)
     }
 
     fun currentGeometry(): DisplayGeometry {

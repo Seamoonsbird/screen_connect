@@ -45,8 +45,95 @@ TYPE_INJECT_TOUCH_EVENT = 2
 TYPE_INJECT_SCROLL_EVENT = 3
 TYPE_BACK_OR_SCREEN_ON = 4
 TYPE_SET_CLIPBOARD = 9
+TYPE_UHID_CREATE = 12
+TYPE_UHID_INPUT = 13
+TYPE_UHID_DESTROY = 14
 TYPE_START_APP = 16
 TYPE_RESIZE_DISPLAY = 21
+
+# Standard USB HID Boot Keyboard Report Descriptor (63 bytes, matches scrcpy client)
+_UHID_KEYBOARD_REPORT_DESC = bytes([
+    0x05, 0x01,  # Usage Page (Generic Desktop)
+    0x09, 0x06,  # Usage (Keyboard)
+    0xA1, 0x01,  # Collection (Application)
+    0x05, 0x07,  #   Usage Page (Key Codes)
+    0x19, 0xE0,  #   Usage Minimum (224 - Left Control)
+    0x29, 0xE7,  #   Usage Maximum (231 - Right GUI)
+    0x15, 0x00,  #   Logical Minimum (0)
+    0x25, 0x01,  #   Logical Maximum (1)
+    0x75, 0x01,  #   Report Size (1)
+    0x95, 0x08,  #   Report Count (8)
+    0x81, 0x02,  #   Input (Data, Variable, Absolute) - Modifier byte
+    0x95, 0x01,  #   Report Count (1)
+    0x75, 0x08,  #   Report Size (8)
+    0x81, 0x01,  #   Input (Constant) - Reserved byte
+    0x95, 0x05,  #   Report Count (5)
+    0x75, 0x01,  #   Report Size (1)
+    0x05, 0x08,  #   Usage Page (LEDs)
+    0x19, 0x01,  #   Usage Minimum (1)
+    0x29, 0x05,  #   Usage Maximum (5)
+    0x91, 0x02,  #   Output (Data, Variable, Absolute) - LED report
+    0x95, 0x01,  #   Report Count (1)
+    0x75, 0x03,  #   Report Size (3)
+    0x91, 0x01,  #   Output (Constant) - LED padding
+    0x95, 0x06,  #   Report Count (6)
+    0x75, 0x08,  #   Report Size (8)
+    0x15, 0x00,  #   Logical Minimum (0)
+    0x25, 0x65,  #   Logical Maximum (101)
+    0x05, 0x07,  #   Usage Page (Key Codes)
+    0x19, 0x00,  #   Usage Minimum (0)
+    0x29, 0x65,  #   Usage Maximum (101)
+    0x81, 0x00,  #   Input (Data, Array) - 6 key slots
+    0xC0,        # End Collection
+])
+
+# Windows VK name (from KeyboardMonitor) -> USB HID Usage ID (Page 0x07)
+_VK_TO_HID_MODIFIER: dict[str, int] = {
+    "ControlLeft": 0x01,
+    "ShiftLeft": 0x02,
+    "AltLeft": 0x04,
+    "MetaLeft": 0x08,
+    "ControlRight": 0x10,
+    "ShiftRight": 0x20,
+    "AltRight": 0x40,
+    "MetaRight": 0x80,
+}
+
+_VK_TO_HID_KEY: dict[str, int] = {
+    "Enter": 0x28,
+    "Escape": 0x29,
+    "Backspace": 0x2A,
+    "Tab": 0x2B,
+    "Space": 0x2C,
+    "-": 0x2D,
+    "=": 0x2E,
+    "[": 0x2F,
+    "]": 0x30,
+    "\\": 0x31,
+    ";": 0x33,
+    "'": 0x34,
+    "`": 0x35,
+    ",": 0x36,
+    ".": 0x37,
+    "/": 0x38,
+    "CapsLock": 0x39,
+    "Insert": 0x49,
+    "Home": 0x4A,
+    "PageUp": 0x4B,
+    "Delete": 0x4C,
+    "End": 0x4D,
+    "PageDown": 0x4E,
+    "ArrowRight": 0x4F,
+    "ArrowLeft": 0x50,
+    "ArrowDown": 0x51,
+    "ArrowUp": 0x52,
+}
+for _i, _ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    _VK_TO_HID_KEY[f"Key{_ch}"] = 0x04 + _i
+for _i, _d in enumerate("1234567890"):
+    _VK_TO_HID_KEY[f"Digit{_d}"] = 0x1E + _i
+for _i in range(1, 13):
+    _VK_TO_HID_KEY[f"F{_i}"] = 0x3A + (_i - 1)
 
 ACTION_DOWN = 0
 ACTION_UP = 1
@@ -350,10 +437,14 @@ class ScrcpyHost:
     # ---- main streaming loop ------------------------------------------------
     def _run(self) -> None:
         try:
-            if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), SCRCPY_SERVER_REMOTE):
+            scid = self._scid
+            # CRITICAL: Push to a per-scid jar path + cleanup=false so launching a
+            # continuity window NEVER overwrites/truncates the jar currently mmapped
+            # by the running main scrcpy-server process (which causes SIGBUS / socket closed)!
+            remote_jar = f"/data/local/tmp/scrcpy-server_{scid:08x}.jar"
+            if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), remote_jar):
                 raise RuntimeError("adb push scrcpy-server 失败")
 
-            scid = self._scid
             socket_name = f"localabstract:scrcpy_{scid:08x}"
             if not setup_forward(self._serial, self._local_port, socket_name):
                 raise RuntimeError("adb forward scrcpy 端口失败")
@@ -369,6 +460,7 @@ class ScrcpyHost:
             srv_args = [
                 ver,
                 f"scid={scid:08x}",
+                "cleanup=false",
                 "tunnel_forward=true",
                 "audio=false",
                 "control=true",
@@ -381,13 +473,16 @@ class ScrcpyHost:
                 "send_frame_meta=true",
             ]
             if self._new_display:
-                # CRITICAL: keep vd_system_decorations=false!
-                # Setting vd_system_decorations=true attaches Android SystemUI's
-                # EdgeBackGestureHandler onto the VirtualDisplay, which on Honor/Android 15-17
-                # breaks the phone's physical side-swipe back gesture even after closing the VD!
-                # PhoneMirrorWindow already provides permanent Back/Home/Recents nav buttons.
+                # CRITICAL:
+                # 1. `flex_display=true` is REQUIRED by scrcpy-server v5.2 for live
+                #    TYPE_RESIZE_DISPLAY (21); without it NewDisplayCapture.requestResize()
+                #    throws IllegalStateException("Cannot resize a non-flex display") and
+                #    closes the socket immediately on window drag/maximize!
+                # 2. Keep `vd_system_decorations=false` so Android SystemUI does NOT attach
+                #    EdgeBackGestureHandler onto the VD (which breaks phone side-swipe back).
                 srv_args.extend([
                     f"new_display={self._new_display}",
+                    "flex_display=true",
                     "vd_destroy_content=true",
                     "vd_system_decorations=false",
                 ])
@@ -401,15 +496,15 @@ class ScrcpyHost:
             # Wrap scrcpy-server in an on-device POSIX sh watchdog:
             #  1. Instant self-destruct on stdin EOF (PC stop / crash / USB cable yank!)
             #  2. Instant self-destruct when Android App writes a newer ANDROID_KILL_VD_MARKER
-            #     (timestamp comparison allows multiple concurrent continuity windows to all
-            #      react cleanly to one offline "force close" tap without colliding!)
+            #  3. Removes ONLY its own per-scid jar & timestamp file on exit!
             joined_args = " ".join(srv_args)
             ts_file = f"/data/local/tmp/.sc_ts_{scid:08x}"
             shell_script = (
                 f"KILL_FILE={ANDROID_KILL_VD_MARKER}; "
                 f"TS_FILE={ts_file}; "
+                f"JAR_FILE={remote_jar}; "
                 "touch \"$TS_FILE\" 2>/dev/null; "
-                f"CLASSPATH={SCRCPY_SERVER_REMOTE} app_process / com.genymobile.scrcpy.Server {joined_args} & "
+                f"CLASSPATH=\"$JAR_FILE\" app_process / com.genymobile.scrcpy.Server {joined_args} & "
                 "PID=$!; "
                 "( while kill -0 $PID 2>/dev/null; do "
                 "if [ -f \"$KILL_FILE\" ] && [ \"$KILL_FILE\" -nt \"$TS_FILE\" ]; then "
@@ -419,7 +514,7 @@ class ScrcpyHost:
                 "cat >/dev/null 2>&1; "
                 "kill -TERM $PID 2>/dev/null; sleep 0.25; kill -KILL $PID 2>/dev/null; "
                 "kill -TERM $WPID 2>/dev/null; "
-                "rm -f \"$TS_FILE\" 2>/dev/null; "
+                "rm -f \"$TS_FILE\" \"$JAR_FILE\" 2>/dev/null; "
                 "wait $PID 2>/dev/null"
             )
             cmd = [adb_exe, "-s", self._serial, "shell", shell_script]
@@ -567,3 +662,241 @@ class ScrcpyHost:
             s = line.strip()
             if s:
                 log.info("[scrcpy-server] %s", s)
+
+
+class ScrcpyUhidKeyboard:
+    """Zero-video `/dev/uhid` virtual USB HID keyboard on Android via scrcpy-server.
+
+    Unlike `adb shell input keyevent` (which uses `VIRTUAL_KEYBOARD` deviceId=-1 and is
+    bypassed by Chinese 3rd-party IMEs like Sogou/Baidu/Gboard/Honor IME, typing only raw
+    English letters), UHID creates a genuine Linux kernel hardware keyboard (`/dev/input/eventX`),
+    so Android's native 3rd-party Pinyin IME receives real physical keyboard events and
+    displays its Pinyin candidate bar natively!
+    """
+
+    UHID_ID = 1
+
+    def __init__(self, serial: str, local_port: int = 27186, scid: int = 0x1A2B3C50) -> None:
+        self._serial = serial
+        self._local_port = local_port
+        self._scid = int(scid) & 0x7FFFFFFF
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._mod_mask: int = 0
+        self._pressed_keys: list[int] = []
+
+    @property
+    def is_ready(self) -> bool:
+        return self._ready.is_set() and self._sock is not None and not self._stop.is_set()
+
+    def start(self) -> None:
+        if not self._serial or not SCRCPY_SERVER_LOCAL.exists() or not find_adb():
+            return
+        self._stop.clear()
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="scrcpy-uhid-kbd"
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._ready.clear()
+        with self._lock:
+            s, self._sock = self._sock, None
+            self._mod_mask = 0
+            self._pressed_keys.clear()
+        if s is not None:
+            try:
+                # Release any held keys and destroy the UHID device cleanly
+                s.sendall(self._pack_input(0, []))
+                s.sendall(struct.pack(">BH", TYPE_UHID_DESTROY, self.UHID_ID))
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        kill_scrcpy_server(self._serial, scid=self._scid)
+        remove_forward(self._serial, self._local_port)
+
+    def send_key_event(self, vk_name: str, down: bool) -> bool:
+        """Forward a Windows key press/release as a real 8-byte USB HID boot keyboard report."""
+        if not self.is_ready:
+            return False
+        mod_bit = _VK_TO_HID_MODIFIER.get(vk_name)
+        hid_key = _VK_TO_HID_KEY.get(vk_name)
+        if mod_bit is None and hid_key is None:
+            return False
+
+        with self._lock:
+            s = self._sock
+            if s is None:
+                return False
+            changed = False
+            if mod_bit is not None:
+                new_mask = (self._mod_mask | mod_bit) if down else (self._mod_mask & ~mod_bit)
+                if new_mask != self._mod_mask:
+                    self._mod_mask = new_mask
+                    changed = True
+            elif hid_key is not None:
+                if down:
+                    if hid_key not in self._pressed_keys:
+                        if len(self._pressed_keys) >= 6:
+                            self._pressed_keys.pop(0)
+                        self._pressed_keys.append(hid_key)
+                        changed = True
+                else:
+                    if hid_key in self._pressed_keys:
+                        self._pressed_keys.remove(hid_key)
+                        changed = True
+            if not changed:
+                return True
+            pkt = self._pack_input(self._mod_mask, self._pressed_keys)
+            try:
+                s.sendall(pkt)
+                return True
+            except OSError as exc:
+                log.warning("UHID keyboard send failed: %s", exc)
+                self._ready.clear()
+                return False
+
+    def release_all(self) -> None:
+        """Release all stuck keys/modifiers (e.g. when cursor leaves Android)."""
+        with self._lock:
+            if not self._mod_mask and not self._pressed_keys:
+                return
+            self._mod_mask = 0
+            self._pressed_keys.clear()
+            s = self._sock
+            if s is not None:
+                try:
+                    s.sendall(self._pack_input(0, []))
+                except OSError:
+                    pass
+
+    @classmethod
+    def _pack_create(cls, name: str = "ScreenConnect HID Keyboard") -> bytes:
+        name_b = name.encode("utf-8")[:255]
+        desc = _UHID_KEYBOARD_REPORT_DESC
+        return (
+            struct.pack(">BHHHB", TYPE_UHID_CREATE, cls.UHID_ID, 0x18D1, 0x4EE7, len(name_b))
+            + name_b
+            + struct.pack(">H", len(desc))
+            + desc
+        )
+
+    @classmethod
+    def _pack_input(cls, mod_mask: int, keys: list[int]) -> bytes:
+        padded = (keys[:6] + [0, 0, 0, 0, 0, 0])[:6]
+        report = bytes([mod_mask & 0xFF, 0, *padded])
+        return struct.pack(">BHH", TYPE_UHID_INPUT, cls.UHID_ID, len(report)) + report
+
+    def _run(self) -> None:
+        try:
+            scid = self._scid
+            remote_jar = f"/data/local/tmp/scrcpy-server_{scid:08x}.jar"
+            if not push_file(self._serial, str(SCRCPY_SERVER_LOCAL), remote_jar):
+                log.warning("UHID keyboard: adb push failed")
+                return
+            socket_name = f"localabstract:scrcpy_{scid:08x}"
+            if not setup_forward(self._serial, self._local_port, socket_name):
+                log.warning("UHID keyboard: adb forward failed")
+                return
+            ver = _detect_scrcpy_jar_version(SCRCPY_SERVER_LOCAL)
+            adb_exe = find_adb()
+            if not adb_exe:
+                return
+            kill_scrcpy_server(self._serial, scid=scid)
+
+            srv_args = " ".join([
+                ver,
+                f"scid={scid:08x}",
+                "cleanup=false",
+                "tunnel_forward=true",
+                "video=false",
+                "audio=false",
+                "control=true",
+                "send_device_meta=false",
+                "send_dummy_byte=true",
+            ])
+            shell_script = (
+                f"JAR_FILE={remote_jar}; "
+                f"CLASSPATH=\"$JAR_FILE\" app_process / com.genymobile.scrcpy.Server {srv_args} & "
+                "PID=$!; "
+                "cat >/dev/null 2>&1; "
+                "kill -TERM $PID 2>/dev/null; sleep 0.2; kill -KILL $PID 2>/dev/null; "
+                "rm -f \"$JAR_FILE\" 2>/dev/null; "
+                "wait $PID 2>/dev/null"
+            )
+            self._proc = subprocess.Popen(
+                [adb_exe, "-s", self._serial, "shell", shell_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            threading.Thread(
+                target=ScrcpyHost._log_server, args=(self._proc,),
+                daemon=True, name="scrcpy-uhid-log",
+            ).start()
+
+            # Connect single control socket (expects 1 dummy byte)
+            deadline = time.monotonic() + 6.0
+            sock: socket.socket | None = None
+            while time.monotonic() < deadline and not self._stop.is_set():
+                cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                cand.settimeout(3.0)
+                try:
+                    cand.connect(("127.0.0.1", self._local_port))
+                    cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    if cand.recv(1):
+                        cand.settimeout(None)
+                        sock = cand
+                        break
+                    cand.close()
+                except OSError:
+                    cand.close()
+                time.sleep(0.15)
+            if sock is None or self._stop.is_set():
+                return
+
+            sock.sendall(self._pack_create())
+            with self._lock:
+                self._sock = sock
+            self._ready.set()
+            log.info("UHID hardware keyboard active on %s (scid=%08x, port=%d)",
+                     self._serial, scid, self._local_port)
+
+            # Keep reading device messages (e.g. UHID output/LED feedback) until closed
+            while not self._stop.is_set():
+                try:
+                    data = sock.recv(256)
+                    if not data:
+                        break
+                except OSError:
+                    break
+        except Exception as exc:
+            if not self._stop.is_set():
+                log.warning("UHID keyboard stopped: %s", exc)
+        finally:
+            self._ready.clear()

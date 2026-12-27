@@ -26,10 +26,19 @@ _NAME_TO_VK = {
     "page up": "PageUp", "page down": "PageDown",
     "left": "ArrowLeft", "right": "ArrowRight",
     "up": "ArrowUp", "down": "ArrowDown",
-    "shift": "ShiftLeft", "ctrl": "ControlLeft", "alt": "AltLeft",
-    "windows": "MetaLeft", "cmd": "MetaLeft", "app": "App",
+    "shift": "ShiftLeft", "right shift": "ShiftRight",
+    "ctrl": "ControlLeft", "right ctrl": "ControlRight",
+    "alt": "AltLeft", "right alt": "AltRight",
+    "caps lock": "CapsLock",
+    "windows": "MetaLeft", "left windows": "MetaLeft",
+    "right windows": "MetaRight", "cmd": "MetaLeft", "app": "App",
 }
-_SPECIAL = {"shift", "ctrl", "alt", "windows", "cmd"}
+for _fn in range(1, 13):
+    _NAME_TO_VK[f"f{_fn}"] = f"F{_fn}"
+_SPECIAL = {
+    "shift", "right shift", "ctrl", "right ctrl", "alt", "right alt",
+    "windows", "left windows", "right windows", "cmd", "caps lock",
+}
 
 
 def _to_vk_name(name: str) -> str:
@@ -80,13 +89,14 @@ class KeyboardMonitor(threading.Thread):
             from input import injector
             if injector.is_injecting():
                 return  # our own SendInput, not user input
-            if event.event_type != "down":
-                return  # shares only forward presses
-            name = event.name or f"vk_{event.scan_code}"
+            if event.event_type not in ("down", "up"):
+                return
+            down = event.event_type == "down"
+            name = (event.name or f"vk_{event.scan_code}").lower()
             text = ""
-            if name not in _SPECIAL and not _NAME_TO_VK.get(name):
+            if down and name not in _SPECIAL and not _NAME_TO_VK.get(name):
                 text = self._text_for_event(event, name)
-            self._on_key(_to_vk_name(name), text, True)
+            self._on_key(_to_vk_name(name), text, down)
         except Exception as exc:
             log.debug("keyboard hook handler ignored error: %s", exc)
 

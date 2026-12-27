@@ -298,3 +298,29 @@ def get_foreground_package(serial: str) -> str | None:
                 if pkg and pkg not in _LAUNCHER_PACKAGES:
                     return pkg
     return None
+
+
+def get_device_screen_state(serial: str) -> tuple[bool, bool] | None:
+    """Query Android lockscreen & screen-power state via ADB (`(locked, screen_on)`).
+
+    Used as a pure-ADB fallback for the PhoneMirrorWindow in-frame lock hint when
+    the WebSocket control channel is not connected.
+    """
+    if not serial:
+        return None
+    r = run_adb(["shell", "dumpsys", "window", "policy"], serial=serial, timeout=3.0)
+    if not r or not r.stdout:
+        return None
+    out = r.stdout
+    locked = (
+        "mShowingLockscreen=true" in out
+        or "isStatusBarKeyguard=true" in out
+        or "mKeyguardShowing=true" in out
+        or ("showing=true" in out and "Keyguard" in out)
+    )
+    screen_on = not (
+        "screenState=SCREEN_STATE_OFF" in out
+        or "mAwake=false" in out
+        or "mScreenOnEarly=false" in out
+    )
+    return locked, screen_on

@@ -109,7 +109,23 @@ class InputBridge {
     return {'w': 1920, 'h': 1080, 'rotation': 0};
   }
 
-  static void bindOrientationChannel(void Function(int w, int h, int rotation) onChanged) {
+  static Future<Map<String, bool>> getScreenState() async {
+    try {
+      final r = await _orientationChannel.invokeMethod('getScreenState');
+      if (r is Map) {
+        return {
+          'locked': r['locked'] == true,
+          'screenOn': r['screenOn'] != false,
+        };
+      }
+    } catch (_) {}
+    return {'locked': false, 'screenOn': true};
+  }
+
+  static void bindOrientationChannel(
+    void Function(int w, int h, int rotation) onChanged, {
+    void Function(bool locked, bool screenOn)? onScreenState,
+  }) {
     _orientationChannel.setMethodCallHandler((MethodCall call) async {
       if (call.method == 'changed' && call.arguments is Map) {
         final args = call.arguments as Map;
@@ -117,6 +133,9 @@ class InputBridge {
         final h = (args['h'] as num?)?.toInt() ?? 0;
         final rot = (args['rotation'] as num?)?.toInt() ?? 0;
         if (w > 0 && h > 0) onChanged(w, h, rot);
+      } else if (call.method == 'screenState' && call.arguments is Map) {
+        final args = call.arguments as Map;
+        onScreenState?.call(args['locked'] == true, args['screenOn'] != false);
       }
     });
   }
@@ -388,6 +407,20 @@ class InputBridge {
 
   static Future<void> imeAction(int action) =>
       _invoke(_imeChannel, 'action', {'action': action});
+
+  static Future<bool> isDefaultImeSelf() async {
+    try {
+      return await _imeChannel.invokeMethod('isDefaultImeSelf') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> showImePicker() async {
+    try {
+      await _imeChannel.invokeMethod('showImePicker');
+    } catch (_) {}
+  }
 
   static Future<dynamic> _invoke(
     MethodChannel ch,

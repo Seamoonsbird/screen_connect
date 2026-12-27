@@ -12,6 +12,7 @@ import time
 
 from adb import inject_android_keycode, inject_android_swipe, inject_android_tap
 from models import ImeMode
+from streaming.scrcpy_host import ScrcpyUhidKeyboard
 from virtual_display import VirtualDisplaySession
 from .share_window_tracker import ShareWindowTracker
 
@@ -89,6 +90,7 @@ class ShareController:
         self._poll_stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._mouse_lock = threading.Lock()
+        self._uhid_kbd: ScrcpyUhidKeyboard | None = None
         self._tracker = ShareWindowTracker(
             host,
             fps=settings.share_window_fps,
@@ -141,12 +143,14 @@ class ShareController:
                  dev.x, dev.y, dev.width, dev.height, self._vdd_monitor)
         # Start streaming any Windows apps dragged onto the virtual screen
         self._tracker.start(self._vdd_rect)
+        self._sync_uhid_keyboard()
         self._sync_cross_state()
         self._start_cursor_poller()
         return True
 
     def leave(self) -> None:
         self._stop_cursor_poller()
+        self._stop_uhid_keyboard()
         if self._on_tablet:
             self._host.send_json({"t": "cross", "to": "pc"})
         self._tracker.stop()
@@ -308,6 +312,8 @@ class ShareController:
                 self._left_down = False
                 self._dragging = False
                 self._drag_points.clear()
+                if self._uhid_kbd is not None:
+                    self._uhid_kbd.release_all()
                 log.info("share: cursor returned to PC (%.0f, %.0f)", x, y)
                 self._host.send_json({"t": "cross", "to": "pc"})
                 self._update_ime_proxy()
@@ -392,6 +398,30 @@ class ShareController:
         elif name == "wheel":
             self._host.send_json({"t": "vwheel", "dy": delta})
 
+    def _sync_uhid_keyboard(self) -> None:
+        """Start/stop the real `/dev/uhid` USB HID keyboard on Android when Share Mode
+        uses Android IME mode (so 3rd-party Chinese Pinyin IMEs like Sogou/Baidu/Gboard/Honor
+        receive genuine physical keyboard events and compose Chinese natively!)."""
+        want = (
+            self._vdd is not None
+            and self._settings.ime_mode == ImeMode.ANDROID.value
+        )
+        serial = self._get_adb_serial() if self._get_adb_serial else None
+        if not want or not serial:
+            self._stop_uhid_keyboard()
+            return
+        if self._uhid_kbd is not None and self._uhid_kbd._serial == serial:
+            return
+        self._stop_uhid_keyboard()
+        kbd = ScrcpyUhidKeyboard(serial)
+        self._uhid_kbd = kbd
+        kbd.start()
+
+    def _stop_uhid_keyboard(self) -> None:
+        kbd, self._uhid_kbd = self._uhid_kbd, None
+        if kbd is not None:
+            kbd.stop()
+
     def on_key(self, name: str, text: str, down: bool) -> None:
         # Forward Windows keyboard when cursor is on Android OR Android has active text focus
         if not (self._on_tablet or self._android_editable_focus):
@@ -399,10 +429,20 @@ class ShareController:
         if self._settings.ime_mode == ImeMode.WINDOWS.value:
             # Windows top-center IME bar handles composition & calls send_committed_text()
             return
-        # Android IME mode: keep user's native Android keyboard (Gboard/Sogou/Baidu)!
-        # Send real hardware Android KeyEvents via fast persistent ADB shell pipe so
-        # Android's own pinyin IME composes natively; fall back to Accessibility text
-        # injection over WebSocket when ADB is unavailable (WiFi-only).
+        # Android IME mode:
+        # 1. Preferred: real kernel `/dev/uhid` USB HID keyboard via scrcpy-server!
+        #    Passes press & release (including Shift/Ctrl/Alt) directly through Android's
+        #    Linux input subsystem so 3rd-party Pinyin IMEs (Sogou/Baidu/Gboard/Honor)
+        #    pop up native Chinese Pinyin candidates!
+        if self._uhid_kbd is not None and self._uhid_kbd.is_ready:
+            if self._uhid_kbd.send_key_event(name, down):
+                return
+        elif self._uhid_kbd is None:
+            self._sync_uhid_keyboard()
+
+        # 2. Fallback (only on key press) when ADB/UHID is unavailable (WiFi-only)
+        if not down:
+            return
         serial = self._get_adb_serial() if self._get_adb_serial else None
         kc = _VK_TO_AKEYCODE.get(name)
         if serial and kc is not None:
@@ -424,6 +464,7 @@ class ShareController:
 
     # ---- internals ----------------------------------------------------------
     def _update_ime_proxy(self) -> None:
+        self._sync_uhid_keyboard()
         if not self._on_ime_proxy_toggle:
             return
         # Show the top-center Windows IME bar ONLY when Windows IME mode is active

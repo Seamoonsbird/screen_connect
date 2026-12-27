@@ -7,11 +7,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import java.lang.ref.WeakReference
 
 /**
@@ -54,6 +57,67 @@ class MyAccessibilityService : AccessibilityService() {
         @Volatile var focusListener: ((Boolean, String) -> Unit)? = null
         @Volatile private var lastActive: Boolean = false
         @Volatile private var lastText: String = ""
+        @Volatile private var liveSyncScheduled: Boolean = false
+
+        private val liveSyncRunnable = object : Runnable {
+            override fun run() {
+                liveSyncScheduled = false
+                if (!lastActive) return
+                // Prefer direct InputConnection text when ScreenConnectImeService is active
+                // (works reliably even in WebViews, Flutter, WeChat, and after app clears box!).
+                val imeText = ScreenConnectImeService.readLiveText()
+                val freshText = if (imeText != null) {
+                    imeText
+                } else {
+                    val node = findFocusedEditable()
+                    if (node != null) {
+                        runCatching { node.refresh() }
+                        val t = readNodeText(node)
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                        t
+                    } else {
+                        null
+                    }
+                }
+                if (freshText != null && freshText != lastText) {
+                    lastText = freshText
+                    focusListener?.invoke(true, freshText)
+                }
+                if (lastActive) {
+                    liveSyncScheduled = true
+                    mainHandler.postDelayed(this, 350L)
+                }
+            }
+        }
+
+        private fun ensureLiveSyncTicker(active: Boolean) {
+            if (active && !liveSyncScheduled) {
+                liveSyncScheduled = true
+                mainHandler.postDelayed(liveSyncRunnable, 350L)
+            } else if (!active && liveSyncScheduled) {
+                mainHandler.removeCallbacks(liveSyncRunnable)
+                liveSyncScheduled = false
+            }
+        }
+
+        /** Called by ScreenConnectImeService on onStartInput/onUpdateSelection/onFinishInput
+         *  so PC's Win IME bar ALWAYS mirrors Android's real-time EditText text (even when
+         *  cleared/modified on the phone or by the app!). */
+        fun reportLiveImeState(active: Boolean, text: String) {
+            mainHandler.post {
+                val changedActive = active != lastActive
+                if (changedActive || (active && text != lastText)) {
+                    lastActive = active
+                    lastText = if (active) text else ""
+                    ensureLiveSyncTicker(active)
+                    if (changedActive) {
+                        NativeLogBridge.info("IME", "IME服务输入状态变化", "active=$active len=${lastText.length}")
+                    }
+                    focusListener?.invoke(active, lastText)
+                }
+            }
+        }
 
         /** Dump all interactive Accessibility windows + their displayId/focus state
          *  into the Android in-app Log page to diagnose gesture/display focus bugs. */
@@ -223,8 +287,16 @@ class MyAccessibilityService : AccessibilityService() {
             ownedNode = editableNode != null
         }
 
-        val active = imeVisible || (editableNode != null)
-        val text = if (editableNode != null) readNodeText(editableNode) else if (active) lastText else ""
+        val imeLiveText = ScreenConnectImeService.readLiveText()
+        val active = imeVisible || (editableNode != null) || (imeLiveText != null)
+        val text = when {
+            imeLiveText != null -> imeLiveText
+            editableNode != null -> {
+                runCatching { editableNode.refresh() }
+                readNodeText(editableNode)
+            }
+            else -> ""
+        }
         if (ownedNode) {
             @Suppress("DEPRECATION")
             editableNode?.recycle()
@@ -234,6 +306,7 @@ class MyAccessibilityService : AccessibilityService() {
             val changedActive = active != lastActive
             lastActive = active
             lastText = text
+            ensureLiveSyncTicker(active)
             if (changedActive) {
                 NativeLogBridge.info("IME", "安卓输入状态变化", "active=$active imeWindow=$imeVisible")
             }
@@ -247,6 +320,7 @@ class MyAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 val src = event.source
@@ -264,21 +338,67 @@ class MyAccessibilityService : AccessibilityService() {
         AccessibilityServiceHelper.unbind()
         lastActive = false
         lastText = ""
+        ensureLiveSyncTicker(false)
         NativeLogBridge.warn("A11Y", "无障碍服务已解绑")
         return super.onUnbind(intent)
     }
 }
 
 /**
- * Optional backup IME service (only used if the user explicitly switches Android's active
- * keyboard to ScreenConnect). Normal Share Mode works via ADB hardware keyevents +
- * Accessibility `ACTION_SET_TEXT` so the user can keep their regular Android keyboard!
+ * Backup / Win-IME-compatible InputMethodService:
+ *  - Commits text & special keys directly into any focused Android EditText (including
+ *    WebViews, games, and Flutter apps where Accessibility ACTION_SET_TEXT may be ignored).
+ *  - Continuously reads LIVE text from `currentInputConnection.getExtractedText()` on
+ *    `onStartInput`, `onUpdateSelection`, `commitText`, and `deleteSurroundingText` so
+ *    Windows' top-center Win IME bar ALWAYS mirrors Android's real-time text (never stale!).
  */
 class ScreenConnectImeService : InputMethodService() {
 
     companion object {
         private val mainHandler = Handler(Looper.getMainLooper())
         @Volatile private var activeRef: WeakReference<ScreenConnectImeService>? = null
+        @Volatile private var inputActive: Boolean = false
+
+        private fun isPasswordEditor(info: EditorInfo?): Boolean {
+            if (info == null) return false
+            val cls = info.inputType and InputType.TYPE_MASK_CLASS
+            val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+            return (cls == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            )) || (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        }
+
+        /** Query real-time full text of the focused Android EditText via InputConnection.
+         *  Returns null when ScreenConnectImeService is not actively bound to an editor. */
+        fun readLiveText(): String? {
+            if (!inputActive) return null
+            val svc = activeRef?.get() ?: return null
+            val ic = svc.currentInputConnection ?: return null
+            if (isPasswordEditor(svc.currentInputEditorInfo)) return ""
+            return runCatching {
+                val req = ExtractedTextRequest().apply {
+                    hintMaxChars = 4096
+                    hintMaxLines = 32
+                }
+                ic.getExtractedText(req, 0)?.text?.toString()
+                    ?: run {
+                        val before = ic.getTextBeforeCursor(2048, 0)?.toString() ?: ""
+                        val after = ic.getTextAfterCursor(2048, 0)?.toString() ?: ""
+                        before + after
+                    }
+            }.getOrNull()
+        }
+
+        private fun pushLiveTextDelayed(delayMs: Long = 40L) {
+            mainHandler.postDelayed({
+                val txt = readLiveText()
+                if (txt != null) {
+                    MyAccessibilityService.reportLiveImeState(true, txt)
+                }
+            }, delayMs)
+        }
 
         fun commitIfActive(text: String): Boolean {
             if (text.isEmpty()) return false
@@ -286,6 +406,7 @@ class ScreenConnectImeService : InputMethodService() {
             if (svc.currentInputConnection == null) return false
             mainHandler.post {
                 activeRef?.get()?.currentInputConnection?.commitText(text, 1)
+                pushLiveTextDelayed(35L)
             }
             return true
         }
@@ -297,15 +418,25 @@ class ScreenConnectImeService : InputMethodService() {
                 val ic = activeRef?.get()?.currentInputConnection ?: return@post
                 when (name) {
                     "Backspace" -> ic.deleteSurroundingText(1, 0)
-                    "Enter" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                    "Enter" -> {
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+                    }
                     "Space" -> ic.commitText(" ", 1)
-                    "Tab" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
-                    "Escape" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
+                    "Tab" -> {
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_TAB))
+                    }
+                    "Escape" -> {
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE))
+                        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE))
+                    }
                     "ArrowUp" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP))
                     "ArrowDown" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN))
                     "ArrowLeft" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
                     "ArrowRight" -> ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT))
                 }
+                pushLiveTextDelayed(45L)
             }
             return true
         }
@@ -315,6 +446,7 @@ class ScreenConnectImeService : InputMethodService() {
             if (svc.currentInputConnection == null) return false
             mainHandler.post {
                 activeRef?.get()?.currentInputConnection?.performEditorAction(action)
+                pushLiveTextDelayed(60L)
             }
             return true
         }
@@ -326,19 +458,58 @@ class ScreenConnectImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        inputActive = false
         if (activeRef?.get() === this) {
             activeRef = null
         }
+        MyAccessibilityService.reportLiveImeState(false, "")
         super.onDestroy()
     }
 
-    override fun onStartInput(attribute: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         activeRef = WeakReference(this)
+        val hasInput = attribute != null && attribute.inputType != InputType.TYPE_NULL
+        inputActive = hasInput
+        if (hasInput) {
+            val live = readLiveText() ?: ""
+            MyAccessibilityService.reportLiveImeState(true, live)
+            pushLiveTextDelayed(80L)
+        } else {
+            MyAccessibilityService.reportLiveImeState(false, "")
+        }
     }
 
-    override fun onStartInputView(info: android.view.inputmethod.EditorInfo?, restarting: Boolean) {
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         activeRef = WeakReference(this)
+        inputActive = true
+        val live = readLiveText() ?: ""
+        MyAccessibilityService.reportLiveImeState(true, live)
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(
+            oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd
+        )
+        if (inputActive) {
+            val live = readLiveText()
+            if (live != null) {
+                MyAccessibilityService.reportLiveImeState(true, live)
+            }
+        }
+    }
+
+    override fun onFinishInput() {
+        inputActive = false
+        MyAccessibilityService.reportLiveImeState(false, "")
+        super.onFinishInput()
     }
 }

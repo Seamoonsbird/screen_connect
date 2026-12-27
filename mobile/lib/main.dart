@@ -187,13 +187,20 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       }
     });
 
-    // 3. Background-safe auto-rotation -> PC (syncs Parsec VDD in Extend & Share!)
-    InputBridge.bindOrientationChannel((w, h, rotation) {
-      AppLogger.instance.info(_tag, 'orientation changed', '${w}x$h rot=$rotation');
-      if (connected) {
-        ws.sendJson({'t': 'rotate', 'w': w, 'h': h, 'rotation': rotation});
-      }
-    });
+    // 3. Background-safe auto-rotation & lockscreen state -> PC
+    InputBridge.bindOrientationChannel(
+      (w, h, rotation) {
+        AppLogger.instance.info(_tag, 'orientation changed', '${w}x$h rot=$rotation');
+        if (connected) {
+          ws.sendJson({'t': 'rotate', 'w': w, 'h': h, 'rotation': rotation});
+        }
+      },
+      onScreenState: (locked, screenOn) {
+        if (connected) {
+          ws.sendJson({'t': 'screen_state', 'locked': locked, 'screenOn': screenOn});
+        }
+      },
+    );
 
     // 4. Share Mode floating PC window reverse touches -> PC
     InputBridge.bindShareOverlayInput((ev) {
@@ -282,6 +289,15 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         deviceName = data['name']?.toString() ?? 'PC';
         connected = true;
         AppLogger.instance.ok(_tag, 'connected', 'host=$connectedHost device=$deviceName');
+        InputBridge.getScreenState().then((st) {
+          if (connected) {
+            ws.sendJson({
+              't': 'screen_state',
+              'locked': st['locked'] == true,
+              'screenOn': st['screenOn'] != false,
+            });
+          }
+        });
         _helloWait?.complete();
         notifyListeners();
 
@@ -462,7 +478,23 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       resolutionTier = data['resolutionTier'] as String;
     }
     if (data['scale'] is num) scale = (data['scale'] as num).toDouble();
-    if (data['imeMode'] is String) imeMode = data['imeMode'] as String;
+    if (data['imeMode'] is String) {
+      final nextIme = data['imeMode'] as String;
+      final switchedToAndroid = nextIme == 'android' && imeMode != 'android';
+      imeMode = nextIme;
+      if (switchedToAndroid && mode == ConnectMode.share) {
+        InputBridge.isDefaultImeSelf().then((isSelf) {
+          if (isSelf) {
+            AppLogger.instance.warn(
+              _tag,
+              '安卓输入法模式提示',
+              '当前默认输入法仍为 ScreenConnect，正在唤起切换列表以便切回三方拼音输入法',
+            );
+            InputBridge.showImePicker();
+          }
+        });
+      }
+    }
     if (data['phoneMirrorSource'] is String) {
       phoneMirrorSource = data['phoneMirrorSource'] as String;
     }
