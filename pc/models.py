@@ -83,12 +83,12 @@ def tier_short_edge(tier: str | None) -> int:
 
 
 def compute_tier_scale(tier: str | None, ref_w: int, ref_h: int) -> float:
-    """Compute downscale factor `0.25..1.0` from a real screen `(ref_w, ref_h)` to `tier`."""
+    """Compute downscale factor `0.15..1.0` from a real screen `(ref_w, ref_h)` to `tier`."""
     target = tier_short_edge(tier)
     short = min(ref_w, ref_h)
     if target <= 0 or short <= 0:
         return 1.0
-    return max(0.25, min(1.0, target / float(short)))
+    return max(0.15, min(1.0, target / float(short)))
 
 
 def compute_tier_dimensions(
@@ -184,3 +184,4 @@ class ShareWindowRect:
     win_w: int
     win_h: int
     z_order: int = 0
+    is_system_overlay: bool = False

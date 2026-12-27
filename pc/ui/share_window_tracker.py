@@ -35,6 +35,7 @@ log = logging.getLogger("screenconnect.share.windows")
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
@@ -45,8 +46,10 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 PW_RENDERFULLCONTENT = 0x00000002
 SRCCOPY = 0x00CC0020
+CAPTUREBLT = 0x40000000
 BI_RGB = 0
 DIB_RGB_COLORS = 0
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 MAGIC_SHARE_WIN = 0x53535731  # "SSW1"
 _WIN_HDR = struct.Struct("<IQII")  # magic(4), hwnd(8), z(4), payload_len(4) = 20 bytes
@@ -56,10 +59,44 @@ _IGNORED_CLASSES = frozenset({
     "WorkerW",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
-    "Windows.UI.Core.CoreWindow",
     "NotifyIconOverflowWindow",
     "TaskListThumbnailWnd",
 })
+
+# Windows system IME candidate bars & Windows Ink / Handwriting panel hosts/classes
+# that MUST be captured in Share Mode (even though they use WS_EX_TOOLWINDOW / empty title!).
+_SYSTEM_OVERLAY_PROCS = frozenset({
+    "textinputhost.exe",
+    "windowsinternal.composableshell.experiences.textinput.inputapp.exe",
+    "inputapp.exe",
+    "tabtip.exe",
+    "chsime.exe",
+    "chtime.exe",
+    "sogoucloud.exe",
+    "sgtool.exe",
+    "sogouime.exe",
+    "sogoupy.exe",
+    "baiduime.exe",
+    "wechatime.exe",
+    "qqpyuser.exe",
+    "qqpy.exe",
+    "rime.exe",
+    "weaselserver.exe",
+})
+_SYSTEM_OVERLAY_CLASS_PREFIXES = (
+    "MSCTFIME",
+    "CiceroUI",
+    "SoPY_",
+    "Sogou",
+    "BaiduIME",
+    "WeChatIME",
+    "Weasel",
+    "IPTip",
+    "TabletInput",
+    "Microsoft.IME",
+    "IME",
+)
+_PID_NAME_CACHE: dict[int, str] = {}
 
 
 class RECT(ctypes.Structure):
@@ -131,11 +168,43 @@ def _class_name(hwnd: int) -> str:
     return buf.value
 
 
+def _process_basename(pid: int) -> str:
+    if pid <= 0:
+        return ""
+    cached = _PID_NAME_CACHE.get(pid)
+    if cached is not None:
+        return cached
+    name = ""
+    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if hproc:
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            size = wintypes.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                full = buf.value
+                name = full.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(hproc)
+    if len(_PID_NAME_CACHE) > 256:
+        _PID_NAME_CACHE.clear()
+    _PID_NAME_CACHE[pid] = name
+    return name
+
+
+def _is_system_ime_or_ink_overlay(cls: str, proc_name: str) -> bool:
+    if proc_name in _SYSTEM_OVERLAY_PROCS:
+        return True
+    if cls.startswith(_SYSTEM_OVERLAY_CLASS_PREFIXES):
+        return True
+    return False
+
+
 def enumerate_vdd_windows(
     vdd_rect: tuple[int, int, int, int],
     exclude_pid: int = 0,
 ) -> list[ShareWindowRect]:
-    """Return all visible top-level windows intersecting `vdd_rect=(vx,vy,vw,vh)`,
+    """Return all visible top-level windows (plus Windows IME candidate bars &
+    Windows Ink / Handwriting overlays) intersecting `vdd_rect=(vx,vy,vw,vh)`,
     ordered bottom-to-top (z_order=0 is bottom, higher z_order is on top)."""
     vx, vy, vw, vh = vdd_rect
     if vw <= 0 or vh <= 0:
@@ -148,22 +217,31 @@ def enumerate_vdd_windows(
     def _cb(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
             return True
-        exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        # Skip tool windows and click-through layered overlays, NOT regular desktop windows
-        if (exstyle & WS_EX_TOOLWINDOW) or (
-            (exstyle & WS_EX_LAYERED) and (exstyle & WS_EX_TRANSPARENT)
-        ):
-            return True
         if _is_cloaked(hwnd):
             return True
         cls = _class_name(hwnd)
         if cls in _IGNORED_CLASSES:
             return True
-        if exclude_pid:
-            pid = wintypes.DWORD(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == exclude_pid:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if exclude_pid and pid.value == exclude_pid:
+            return True
+
+        proc_name = _process_basename(int(pid.value))
+        is_sys_overlay = _is_system_ime_or_ink_overlay(cls, proc_name)
+
+        # Ignore non-input CoreWindow shells (e.g. Start/Search host) unless IME/Ink host
+        if cls == "Windows.UI.Core.CoreWindow" and not is_sys_overlay:
+            return True
+
+        exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if not is_sys_overlay:
+            # Skip tool windows and click-through layered overlays, NOT regular desktop windows
+            if (exstyle & WS_EX_TOOLWINDOW) or (
+                (exstyle & WS_EX_LAYERED) and (exstyle & WS_EX_TRANSPARENT)
+            ):
                 return True
+
         rc = _get_window_rect(hwnd)
         if rc is None:
             return True
@@ -178,12 +256,12 @@ def enumerate_vdd_windows(
         if iw < 16 or ih < 16:
             return True
         title = _window_text(hwnd)
-        if not title:
+        if not title and not is_sys_overlay:
             return True
         raw.append(
             ShareWindowRect(
                 hwnd=int(hwnd),
-                title=title[:64],
+                title=(title or f"[{cls[:20]}]")[:64],
                 nx=round((ix0 - vx) / vw, 4),
                 ny=round((iy0 - vy) / vh, 4),
                 nw=round(iw / vw, 4),
@@ -197,6 +275,7 @@ def enumerate_vdd_windows(
                 win_w=x1 - x0,
                 win_h=y1 - y0,
                 z_order=0,
+                is_system_overlay=is_sys_overlay,
             )
         )
         return True
@@ -236,9 +315,13 @@ def capture_window_clip_jpeg(win: ShareWindowRect, quality: int = 75,
 
     old = gdi32.SelectObject(hdc_mem, hbm)
     try:
-        ok = user32.PrintWindow(wintypes.HWND(win.hwnd), hdc_mem, PW_RENDERFULLCONTENT)
+        # System IME / Windows Ink DirectComposition overlays render reliably via
+        # BitBlt(SRCCOPY | CAPTUREBLT) straight from the desktop; regular desktop
+        # windows use PrintWindow(PW_RENDERFULLCONTENT) with CAPTUREBLT fallback.
+        ok = False
+        if not win.is_system_overlay:
+            ok = bool(user32.PrintWindow(wintypes.HWND(win.hwnd), hdc_mem, PW_RENDERFULLCONTENT))
         if not ok:
-            # Fallback: BitBlt directly from the virtual desktop clipped rect
             gdi32.BitBlt(
                 hdc_mem,
                 win.px - win.win_x,
@@ -248,7 +331,7 @@ def capture_window_clip_jpeg(win: ShareWindowRect, quality: int = 75,
                 hdc_screen,
                 win.px,
                 win.py,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             )
         raw = ctypes.string_at(bits, w * h * 4)
         img = Image.frombuffer("RGBA", (w, h), raw, "raw", "BGRA", 0, 1)
@@ -331,19 +414,26 @@ class ShareWindowTracker:
         wid = int(data.get("id", 0))
         with self._lock:
             win = self._windows_by_id.get(wid)
+            vx, vy, vw, vh = self._vdd_rect
         if win is None:
             return
         nx = float(data.get("x", 0.5))
         ny = float(data.get("y", 0.5))
+        # Allow slightly out-of-range nx/ny from Android's 14dp transparent resize halo
+        # so finger drags hit Windows' real outer resize border (HTLEFT/HTRIGHT/HTBOTTOM)!
         px = win.px + nx * win.pw
         py = win.py + ny * win.ph
+        if vw > 0 and vh > 0:
+            px = max(float(vx), min(float(vx + vw - 1), px))
+            py = max(float(vy), min(float(vy + vh - 1), py))
         etype = data.get("type", "")
         btn = int(data.get("button", 1))
         if etype == "down":
-            try:
-                user32.SetForegroundWindow(wintypes.HWND(win.hwnd))
-            except Exception:
-                pass
+            if not win.is_system_overlay:
+                try:
+                    user32.SetForegroundWindow(wintypes.HWND(win.hwnd))
+                except Exception:
+                    pass
             send_mouse_button(px, py, btn, True)
         elif etype == "move":
             send_mouse_motion(px, py)
@@ -373,6 +463,7 @@ class ShareWindowTracker:
                     "w": w.nw,
                     "h": w.nh,
                     "z": w.z_order,
+                    "sys": w.is_system_overlay,
                 }
                 for w in wins
             ]

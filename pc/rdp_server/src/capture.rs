@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP, HDC, HGDIOBJ, RGBQUAD, ReleaseDC,
     SRCCOPY, SelectObject,
 };
@@ -63,7 +63,7 @@ impl CaptureRect {
         let sw = src_width.clamp(u32::from(MIN_RDP_DIMENSION), u32::from(MAX_RDP_DIMENSION)) as u16;
         let sh =
             src_height.clamp(u32::from(MIN_RDP_DIMENSION), u32::from(MAX_RDP_DIMENSION)) as u16;
-        let clamped_scale = scale.clamp(0.25, 1.0);
+        let clamped_scale = scale.clamp(0.15, 1.0);
         let mut ow = ((f32::from(sw) * clamped_scale).round() as u32)
             .clamp(u32::from(MIN_RDP_DIMENSION), u32::from(MAX_RDP_DIMENSION));
         let mut oh = ((f32::from(sh) * clamped_scale).round() as u32)
@@ -330,19 +330,41 @@ impl DxgiState {
                         }
                     }
                 } else {
-                    // Fast nearest-neighbor scaling when `--scale < 1.0`.
+                    // Clean bilinear downscaling when `--scale < 1.0` so lower tiers stay legible.
                     let row_bytes = dst_w * 4;
+                    let x_scale = (copy_src_w as f32) / (dst_w as f32);
+                    let y_scale = (copy_src_h as f32) / (dst_h as f32);
+                    let max_sx = copy_src_w.saturating_sub(1);
+                    let max_sy = copy_src_h.saturating_sub(1);
                     for dy in 0..dst_h {
-                        let sy = crop_y + (dy * copy_src_h) / dst_h;
-                        let src_row = unsafe {
-                            std::slice::from_raw_parts(src_ptr.add(sy * src_pitch), src_pitch)
+                        let fy = (dy as f32 + 0.5) * y_scale - 0.5;
+                        let sy0 = (fy.floor().max(0.0) as usize).min(max_sy);
+                        let sy1 = (sy0 + 1).min(max_sy);
+                        let wy = (fy - sy0 as f32).clamp(0.0, 1.0);
+                        let wy_i = (wy * 256.0) as u32;
+                        let wy_inv = 256 - wy_i;
+                        let row0 = unsafe {
+                            std::slice::from_raw_parts(src_ptr.add((crop_y + sy0) * src_pitch), src_pitch)
+                        };
+                        let row1 = unsafe {
+                            std::slice::from_raw_parts(src_ptr.add((crop_y + sy1) * src_pitch), src_pitch)
                         };
                         let dst_row = &mut out_bgra[dy * row_bytes..(dy + 1) * row_bytes];
                         for dx in 0..dst_w {
-                            let sx = crop_x + (dx * copy_src_w) / dst_w;
-                            let sp = sx * 4;
+                            let fx = (dx as f32 + 0.5) * x_scale - 0.5;
+                            let sx0 = (fx.floor().max(0.0) as usize).min(max_sx);
+                            let sx1 = (sx0 + 1).min(max_sx);
+                            let wx_i = ((fx - sx0 as f32).clamp(0.0, 1.0) * 256.0) as u32;
+                            let wx_inv = 256 - wx_i;
+                            let p00 = (crop_x + sx0) * 4;
+                            let p01 = (crop_x + sx1) * 4;
                             let dp = dx * 4;
-                            dst_row[dp..dp + 4].copy_from_slice(&src_row[sp..sp + 4]);
+                            for c in 0..3 {
+                                let top = (u32::from(row0[p00 + c]) * wx_inv + u32::from(row0[p01 + c]) * wx_i) >> 8;
+                                let bot = (u32::from(row1[p00 + c]) * wx_inv + u32::from(row1[p01 + c]) * wx_i) >> 8;
+                                dst_row[dp + c] = ((top * wy_inv + bot * wy_i) >> 8) as u8;
+                            }
+                            dst_row[dp + 3] = 255;
                         }
                     }
                 }
@@ -520,6 +542,8 @@ impl GdiFallback {
 
     fn capture_into(&mut self, rect: CaptureRect, out_bgra: &mut Vec<u8>) -> Result<()> {
         self.ensure_dib(rect.src_width, rect.src_height)?;
+        // Include CAPTUREBLT so layered system windows (Windows IME candidate bar,
+        // Windows Ink / handwriting strokes, tooltips) are captured on rotated/GDI displays!
         let ok = unsafe {
             BitBlt(
                 self.mem_dc,
@@ -530,7 +554,7 @@ impl GdiFallback {
                 self.screen_dc,
                 rect.x,
                 rect.y,
-                SRCCOPY,
+                SRCCOPY | CAPTUREBLT,
             )
         };
         if ok == 0 {

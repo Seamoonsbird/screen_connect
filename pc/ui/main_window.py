@@ -681,9 +681,27 @@ class MainWindow(FluentWindow):
         return info
 
     # ---- Extend Mode VDD lifecycle + synchronous rotation -------------------
+    def _resolve_extend_vdd_target(self) -> tuple[int, int]:
+        """Determine target Parsec VDD physical resolution for Extend Mode.
+
+        Respects `settings.resolution_tier`:
+          - `native`: use Android's physical screen resolution (or extend fallback)
+          - `720p` / `1080p` / `1440p` / `2160p`: size the VDD to match the tier
+            (so 1440p/2160p genuinely renders at 2K/4K instead of staying at 720p/1080p!)
+          - `360p` / `540p`: keep VDD on a safe 1080p desktop and let the RDP encoder
+            downscale cleanly to 360p/540p without fighting VDD driver mode limits.
+        """
+        ref_w = self._tablet_w or self.settings.extend_w
+        ref_h = self._tablet_h or self.settings.extend_h
+        tier = (self.settings.resolution_tier or "native").strip().lower()
+        if tier in ("720p", "1080p", "1440p", "2160p"):
+            return compute_tier_dimensions(tier, ref_w, ref_h, allow_upscale=True)
+        if tier in ("360p", "540p"):
+            return compute_tier_dimensions("1080p", ref_w, ref_h, allow_upscale=True)
+        return ref_w, ref_h
+
     def _enter_extend(self) -> None:
-        target_w = self._tablet_w or self.settings.extend_w
-        target_h = self._tablet_h or self.settings.extend_h
+        target_w, target_h = self._resolve_extend_vdd_target()
         vdd_x, vdd_y = self._primary_monitor_placement()
         session = VirtualDisplaySession(
             width=target_w,
@@ -697,8 +715,9 @@ class MainWindow(FluentWindow):
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
         self._vdd_device_name = dev.device
         self._refresh_extend_monitor_index()
-        log.info("extend VDD ready: %s at (%d,%d) %dx%d idx=%d",
-                 dev.device, dev.x, dev.y, dev.width, dev.height, self._vdd_monitor)
+        log.info("extend VDD ready: %s at (%d,%d) %dx%d (tier=%s) idx=%d",
+                 dev.device, dev.x, dev.y, dev.width, dev.height,
+                 self.settings.resolution_tier, self._vdd_monitor)
 
     def _leave_extend(self) -> None:
         session, self._vdd = self._vdd, None
@@ -762,7 +781,8 @@ class MainWindow(FluentWindow):
                     if not self.rdp_host.update_rect(self._vdd_rect):
                         info = self._start_pc_stream_for_extend()
                     else:
-                        info = self.rdp_host._stream_info(updated.width, updated.height)
+                        ow, oh = self.rdp_host.output_size
+                        info = self.rdp_host._stream_info(ow, oh)
                 else:
                     info = self._start_pc_stream_for_extend()
                 self._push_mode_and_stream_config(info)
@@ -802,17 +822,41 @@ class MainWindow(FluentWindow):
         if self._mode == Mode.SHARE:
             self.share._update_ime_proxy()
         if self._connected:
-            self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
             if self._mode in (Mode.PC_MIRROR, Mode.EXTEND):
                 if self.settings.protocol == StreamProtocol.RDP.value and self.rdp_host.is_running:
-                    rw, rh = self.rdp_host._active_rect[2], self.rdp_host._active_rect[3]
-                    self.settings.scale = compute_tier_scale(self.settings.resolution_tier, rw, rh)
-                    self.rdp_host.update_stream_params(
-                        fps=self.settings.fps,
-                        bitrate_kbps=self.settings.bitrate_kbps,
-                        scale=self.settings.scale,
-                    )
+                    # In Extend mode, if the chosen tier needs a larger/different VDD
+                    # (e.g. upgrading 1080p -> 1440p/2160p or switching back), recreate VDD!
+                    want_vdd_rebuild = False
+                    if self._mode == Mode.EXTEND and self._vdd is not None:
+                        tw, th = self._resolve_extend_vdd_target()
+                        cur_short = min(self._vdd_rect[2], self._vdd_rect[3])
+                        tgt_short = min(tw, th)
+                        tier = (self.settings.resolution_tier or "native").strip().lower()
+                        if tier in ("1440p", "2160p", "native") and tgt_short > cur_short + 120:
+                            want_vdd_rebuild = True
+                        elif tier in ("720p", "1080p") and cur_short > tgt_short + 240:
+                            want_vdd_rebuild = True
+                    if want_vdd_rebuild:
+                        self._stop_stream_hosts()
+                        self._leave_extend()
+                        try:
+                            self._enter_extend()
+                            info = self._start_pc_stream_for_extend()
+                            self._push_mode_and_stream_config(info)
+                        except Exception as exc:
+                            InfoBar.error("调整拓展分辨率失败", str(exc), duration=5000, parent=self)
+                    else:
+                        rw, rh = self.rdp_host._active_rect[2], self.rdp_host._active_rect[3]
+                        self.settings.scale = compute_tier_scale(self.settings.resolution_tier, rw, rh)
+                        self.settings.save()
+                        self.rdp_host.update_stream_params(
+                            fps=self.settings.fps,
+                            bitrate_kbps=self.settings.bitrate_kbps,
+                            scale=self.settings.scale,
+                        )
+                        self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
                 else:
+                    self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
                     self._stop_stream_hosts()
                     try:
                         info = (
@@ -823,6 +867,8 @@ class MainWindow(FluentWindow):
                         self._push_mode_and_stream_config(info)
                     except Exception as exc:
                         InfoBar.error("切换串流协议失败", str(exc), duration=5000, parent=self)
+            else:
+                self.host.send_json({"t": "stream_params", **self.settings.to_wire_params()})
 
     def _on_tablet_stream_params(self, data: dict) -> None:
         # Reject protocol/codec/phone_mirror_source changes from Android while running
@@ -1113,9 +1159,15 @@ class MainWindow(FluentWindow):
         self._input_window = (t, dict(self._input_counts))
         self.stats_page.set_device(self._device_name)
         self.stats_page.set_mode(self._mode.value)
+        if self._mode in (Mode.PC_MIRROR, Mode.EXTEND) and self.settings.protocol == StreamProtocol.RDP.value and self.rdp_host.is_running:
+            stream_w, stream_h = self.rdp_host.output_size
+        elif self._mode == Mode.EXTEND:
+            stream_w, stream_h = self._vdd_rect[2], self._vdd_rect[3]
+        else:
+            stream_w, stream_h = self._tablet_w, self._tablet_h
         self.stats_page.set_stream(
-            width=self._vdd_rect[2] if self._mode == Mode.EXTEND else self._tablet_w,
-            height=self._vdd_rect[3] if self._mode == Mode.EXTEND else self._tablet_h,
+            width=stream_w,
+            height=stream_h,
             encoder=(
                 "RDP (EGFX H.264)"
                 if self.settings.protocol == StreamProtocol.RDP.value

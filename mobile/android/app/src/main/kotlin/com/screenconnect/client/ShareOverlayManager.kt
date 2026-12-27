@@ -31,6 +31,9 @@ import java.util.concurrent.Executors
  */
 object ShareOverlayManager {
     private const val TAG = "SC.ShareOverlay"
+    // Transparent outer touch halo (in dp) around each floating PC window so fingers
+    // can effortlessly grab Windows' ~8px invisible resize border without leaving the overlay!
+    private const val RESIZE_HALO_DP = 14f
 
     private data class FloatingWin(
         val id: Long,
@@ -39,6 +42,10 @@ object ShareOverlayManager {
         val imageView: ImageView,
         val params: WindowManager.LayoutParams,
         var z: Int,
+        var padLeft: Int,
+        var padTop: Int,
+        var contentW: Int,
+        var contentH: Int,
         var lastBitmap: Bitmap? = null,
     )
 
@@ -81,6 +88,7 @@ object ShareOverlayManager {
         val geo = OrientationMonitor.currentGeometry()
         val screenW = geo.width.coerceAtLeast(1)
         val screenH = geo.height.coerceAtLeast(1)
+        val haloPx = (RESIZE_HALO_DP * primaryCtx.resources.displayMetrics.density).toInt().coerceIn(16, 56)
 
         mainHandler.post {
             val activeIds = HashSet<Long>()
@@ -94,27 +102,49 @@ object ShareOverlayManager {
                 val nh = ((spec["h"] as? Number)?.toDouble() ?: 0.0).coerceIn(0.01, 1.0)
                 val z = (spec["z"] as? Number)?.toInt() ?: 0
                 val title = spec["title"]?.toString() ?: ""
+                val isSysOverlay = spec["sys"] == true
 
                 val px = (nx * screenW).toInt()
                 val py = (ny * screenH).toInt()
                 val pw = (nw * screenW).toInt().coerceAtLeast(32)
                 val ph = (nh * screenH).toInt().coerceAtLeast(32)
 
+                // System popups (IME candidate bar / Ink) don't need a resize halo;
+                // regular Windows apps get a transparent 14dp touch halo clipped to screen bounds!
+                val hPad = if (isSysOverlay) 0 else haloPx
+                val padLeft = if (px > 0) hPad.coerceAtMost(px) else 0
+                val padTop = if (py > 0) hPad.coerceAtMost(py) else 0
+                val padRight = if (px + pw < screenW) hPad.coerceAtMost(screenW - (px + pw)) else 0
+                val padBottom = if (py + ph < screenH) hPad.coerceAtMost(screenH - (py + ph)) else 0
+
+                val winX = px - padLeft
+                val winY = py - padTop
+                val winW = pw + padLeft + padRight
+                val winH = ph + padTop + padBottom
+
                 activeIds.add(id)
                 val existing = windows[id]
                 if (existing == null) {
-                    var created = createOverlay(primaryCtx, primaryWm, preferA11y, id, px, py, pw, ph, z)
+                    var created = createOverlay(
+                        primaryCtx, primaryWm, preferA11y, id,
+                        winX, winY, winW, winH,
+                        padLeft, padTop, pw, ph, z,
+                    )
                     if (created == null && preferA11y && canAppOverlay) {
                         val fbCtx = context.applicationContext
                         val fbWm = fbCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                        created = createOverlay(fbCtx, fbWm, false, id, px, py, pw, ph, z)
+                        created = createOverlay(
+                            fbCtx, fbWm, false, id,
+                            winX, winY, winW, winH,
+                            padLeft, padTop, pw, ph, z,
+                        )
                     }
                     if (created != null) {
                         windows[id] = created
                         NativeLogBridge.info(
                             "SHARE",
                             "显示PC悬浮窗",
-                            "id=$id title=$title rect=${px},${py} ${pw}x${ph} a11y=$preferA11y",
+                            "id=$id title=$title rect=${px},${py} ${pw}x${ph} halo=$hPad a11y=$preferA11y",
                         )
                         // Apply any JPEG frame that arrived before addView completed!
                         pendingFrames.remove(id)?.let { buffered ->
@@ -125,11 +155,25 @@ object ShareOverlayManager {
                     }
                 } else {
                     val p = existing.params
-                    if (p.x != px || p.y != py || p.width != pw || p.height != ph) {
-                        p.x = px
-                        p.y = py
-                        p.width = pw
-                        p.height = ph
+                    val geoChanged = p.x != winX || p.y != winY || p.width != winW || p.height != winH
+                    val padChanged = existing.padLeft != padLeft || existing.padTop != padTop ||
+                        existing.contentW != pw || existing.contentH != ph
+                    if (padChanged) {
+                        existing.padLeft = padLeft
+                        existing.padTop = padTop
+                        existing.contentW = pw
+                        existing.contentH = ph
+                        val lp = FrameLayout.LayoutParams(pw, ph).apply {
+                            leftMargin = padLeft
+                            topMargin = padTop
+                        }
+                        existing.imageView.layoutParams = lp
+                    }
+                    if (geoChanged) {
+                        p.x = winX
+                        p.y = winY
+                        p.width = winW
+                        p.height = winH
                         runCatching { existing.wm.updateViewLayout(existing.container, p) }
                     }
                     existing.z = z
@@ -198,50 +242,30 @@ object ShareOverlayManager {
         wm: WindowManager,
         useA11yType: Boolean,
         id: Long,
-        x: Int,
-        y: Int,
-        w: Int,
-        h: Int,
+        winX: Int,
+        winY: Int,
+        winW: Int,
+        winH: Int,
+        padLeft: Int,
+        padTop: Int,
+        contentW: Int,
+        contentH: Int,
         z: Int,
     ): FloatingWin? {
+        // Outer container is fully TRANSPARENT so the 14dp resize touch halo is invisible!
         val container = FrameLayout(ctx).apply {
-            setBackgroundColor(Color.argb(220, 20, 20, 20))
-            elevation = 8f
+            setBackgroundColor(Color.TRANSPARENT)
         }
         val iv = ImageView(ctx).apply {
+            setBackgroundColor(Color.argb(220, 20, 20, 20))
+            elevation = 6f
             scaleType = ImageView.ScaleType.FIT_XY
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            )
+            layoutParams = FrameLayout.LayoutParams(contentW, contentH).apply {
+                leftMargin = padLeft
+                topMargin = padTop
+            }
         }
         container.addView(iv)
-
-        // Forward touches on the floating PC window directly back to PC!
-        container.setOnTouchListener { v, ev ->
-            val vw = v.width.coerceAtLeast(1).toDouble()
-            val vh = v.height.coerceAtLeast(1).toDouble()
-            val nx = (ev.x / vw).coerceIn(0.0, 1.0)
-            val ny = (ev.y / vh).coerceIn(0.0, 1.0)
-            val type = when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> "down"
-                MotionEvent.ACTION_MOVE -> "move"
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> "up"
-                else -> null
-            }
-            if (type != null) {
-                inputCallback?.invoke(
-                    mapOf(
-                        "id" to id,
-                        "type" to type,
-                        "x" to nx,
-                        "y" to ny,
-                        "button" to 1,
-                    )
-                )
-            }
-            true
-        }
 
         val type = if (useA11yType) {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
@@ -252,8 +276,8 @@ object ShareOverlayManager {
             WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
         }
         val params = WindowManager.LayoutParams(
-            w,
-            h,
+            winW,
+            winH,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -261,13 +285,46 @@ object ShareOverlayManager {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            this.x = x
-            this.y = y
+            this.x = winX
+            this.y = winY
+        }
+
+        val winObj = FloatingWin(
+            id, wm, container, iv, params, z,
+            padLeft, padTop, contentW, contentH,
+        )
+
+        // Forward touches (including the transparent outer resize halo!) directly back to PC.
+        // Do NOT clamp nx/ny to 0..1: slight negative / >1 values land right on Windows'
+        // real outer resize frame so users can effortlessly drag edges & corners!
+        container.setOnTouchListener { _, ev ->
+            val cw = winObj.contentW.coerceAtLeast(1).toDouble()
+            val ch = winObj.contentH.coerceAtLeast(1).toDouble()
+            val nx = ((ev.x - winObj.padLeft) / cw).coerceIn(-0.20, 1.20)
+            val ny = ((ev.y - winObj.padTop) / ch).coerceIn(-0.20, 1.20)
+            val typeStr = when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> "down"
+                MotionEvent.ACTION_MOVE -> "move"
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> "up"
+                else -> null
+            }
+            if (typeStr != null) {
+                inputCallback?.invoke(
+                    mapOf(
+                        "id" to id,
+                        "type" to typeStr,
+                        "x" to nx,
+                        "y" to ny,
+                        "button" to 1,
+                    )
+                )
+            }
+            true
         }
 
         return try {
             wm.addView(container, params)
-            FloatingWin(id, wm, container, iv, params, z)
+            winObj
         } catch (e: Exception) {
             Log.e(TAG, "addView failed for share window $id (a11y=$useA11yType): ${e.message}")
             NativeLogBridge.error("SHARE", "创建PC悬浮窗失败", "id=$id a11y=$useA11yType err=${e.message}")

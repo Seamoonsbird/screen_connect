@@ -119,6 +119,7 @@ class SettingsPage(QWidget):
         self.res_tier_combo = ComboBox(proto_card)
         for label, val in _ALL_TIERS:
             self.res_tier_combo.addItem(label, userData=val)
+        self.res_tier_combo.currentIndexChanged.connect(self._on_resolution_tier_changed)
         pl.addWidget(self.res_tier_combo)
 
         tier_note = BodyLabel(
@@ -353,6 +354,17 @@ class SettingsPage(QWidget):
             self._sync_locks_and_codec()
         finally:
             self._loading = False
+
+    def _on_resolution_tier_changed(self, *_args) -> None:
+        """Apply resolution tier immediately on selection (hot-updates RDP & persists)."""
+        if self._loading or not self.res_tier_combo.isEnabled():
+            return
+        tier = self.res_tier_combo.currentData() or "native"
+        if self._win.settings.resolution_tier == tier:
+            return
+        self._win.settings.resolution_tier = tier
+        self._win.settings.save()
+        self._win.on_settings_applied()
 
     def _on_ime_mode_changed(self, *_args) -> None:
         """Hot-switch Share Mode IME immediately without needing to scroll down & click Save."""

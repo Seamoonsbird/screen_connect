@@ -86,7 +86,9 @@ class ShareController:
         self._dragging = False
         self._drag_points: list[list[float]] = []
         self._last_hook_btn_ts: float = 0.0
-        self._last_rect_refresh = 0.0
+        self._last_hook_move_ts: float = 0.0
+        self._last_vmouse_ts: float = 0.0
+        self._last_vmouse_norm: tuple[float, float] = (-1.0, -1.0)
         self._poll_stop = threading.Event()
         self._poll_thread: threading.Thread | None = None
         self._mouse_lock = threading.Lock()
@@ -180,24 +182,28 @@ class ShareController:
             last_pt = (-99999, -99999)
             last_l = False
             last_r = False
-            last_os_sync = time.monotonic() - 0.8  # first OS rect sync ~0.7s after enter()
+            last_os_sync = time.monotonic() - 2.2  # first OS rect sync ~0.8s after enter()
             pt = _POINT()
             while not self._poll_stop.wait(0.016):
                 if self._vdd is None:
                     break
                 now_mono = time.monotonic()
-                if now_mono - last_os_sync >= 1.5:
+                if now_mono - last_os_sync >= 3.0:
                     last_os_sync = now_mono
                     self._refresh_vdd_rect_from_os()
                 if user32.GetCursorPos(ctypes.byref(pt)):
                     cur = (int(pt.x), int(pt.y))
-                    if cur != last_pt:
+                    # Only synthesize move when WH_MOUSE_LL has been silent (>60ms),
+                    # avoiding hook-vs-poller coordinate races that cause cursor twitching!
+                    if cur != last_pt and (now_mono - self._last_hook_move_ts) > 0.06:
                         last_pt = cur
-                        self.on_mouse("move", cur[0], cur[1], 0)
+                        self._on_mouse_internal("move", cur[0], cur[1], 0)
+                    elif cur != last_pt:
+                        last_pt = cur
                     l_now = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
                     r_now = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
                     # Only synthesize button transitions if WH_MOUSE_LL hasn't delivered one recently
-                    hook_idle = (time.monotonic() - self._last_hook_btn_ts) > 0.08
+                    hook_idle = (now_mono - self._last_hook_btn_ts) > 0.08
                     if l_now != last_l:
                         last_l = l_now
                         if hook_idle:
@@ -284,9 +290,26 @@ class ShareController:
 
     # ---- PC mouse / keyboard routing ----------------------------------------
     def on_mouse(self, name: str, x: float, y: float, delta: int = 0) -> None:
-        if name in ("ldown", "lup", "rdown", "rup", "mdown", "mup"):
-            self._last_hook_btn_ts = time.monotonic()
+        now = time.monotonic()
+        if name == "move":
+            self._last_hook_move_ts = now
+        elif name in ("ldown", "lup", "rdown", "rup", "mdown", "mup"):
+            self._last_hook_btn_ts = now
         self._on_mouse_internal(name, x, y, delta)
+
+    def _emit_vmouse_paced(self, nx: float, ny: float, force: bool = False) -> None:
+        """Send vmouse at most 60Hz (16ms) and skip sub-pixel jitter so Android's
+        WindowManager never builds up a laggy backlog from 500-1000Hz gaming mice."""
+        now = time.monotonic()
+        lx, ly = self._last_vmouse_norm
+        if not force:
+            if (now - self._last_vmouse_ts) < 0.015:
+                return
+            if abs(nx - lx) < 0.0004 and abs(ny - ly) < 0.0004:
+                return
+        self._last_vmouse_ts = now
+        self._last_vmouse_norm = (nx, ny)
+        self._host.send_json({"t": "vmouse", "x": round(nx, 4), "y": round(ny, 4)})
 
     def _on_mouse_internal(self, name: str, x: float, y: float, delta: int = 0) -> None:
         with self._mouse_lock:
@@ -297,13 +320,6 @@ class ShareController:
             return
         self._cursor_x, self._cursor_y = x, y
 
-        # Periodically sync actual OS VDD coordinates in case Windows moved/repositioned
-        # the virtual monitor (e.g. multi-monitor topology shift or user Display Settings).
-        now = time.monotonic()
-        if now - self._last_rect_refresh >= 1.5:
-            self._last_rect_refresh = now
-            self._refresh_vdd_rect_from_os()
-
         pos = self._resolve(x, y)
         if pos is None:
             if self._on_tablet or self._cursor_on_vdd:
@@ -312,6 +328,7 @@ class ShareController:
                 self._left_down = False
                 self._dragging = False
                 self._drag_points.clear()
+                self._last_vmouse_norm = (-1.0, -1.0)
                 if self._uhid_kbd is not None:
                     self._uhid_kbd.release_all()
                 log.info("share: cursor returned to PC (%.0f, %.0f)", x, y)
@@ -320,9 +337,9 @@ class ShareController:
             return
 
         self._cursor_on_vdd = True
-        # If a Windows app is covering this pixel on the VDD, let Windows handle
-        # clicks/drags natively, BUT KEEP sending `vmouse` so Android's pointer
-        # overlay remains visibly rendered on top of the floating Windows app!
+        # If a Windows app (or its ~10px outer resize frame!) covers this pixel on the VDD,
+        # let Windows handle clicks/drags/resizing natively, while KEEPING `vmouse` synced
+        # so Android's pointer overlay stays visibly rendered on top of the floating window!
         nx, ny = pos
         if self._point_hits_vdd_window(x, y):
             if self._on_tablet:
@@ -333,7 +350,7 @@ class ShareController:
                 log.info("share: cursor entered Windows app on VDD (%.0f, %.0f) — keeping Android cursor visible", x, y)
                 self._update_ime_proxy()
             if name == "move":
-                self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
+                self._emit_vmouse_paced(nx, ny)
             return
 
         if not self._on_tablet:
@@ -341,10 +358,11 @@ class ShareController:
             log.info("share: cursor crossed -> Android at (%.0f, %.0f) norm=(%.3f, %.3f) vdd=%s",
                      x, y, pos[0], pos[1], self._vdd_rect)
             self._host.send_json({"t": "cross", "to": "tablet"})
+            self._emit_vmouse_paced(nx, ny, force=True)
             self._update_ime_proxy()
 
         if name == "move":
-            self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
+            self._emit_vmouse_paced(nx, ny)
             if self._left_down:
                 dx0 = nx - self._down_norm[0]
                 dy0 = ny - self._down_norm[1]
@@ -360,7 +378,7 @@ class ShareController:
             self._down_norm = (nx, ny)
             self._down_time = time.monotonic()
             self._drag_points = [[round(nx, 4), round(ny, 4)]]
-            self._host.send_json({"t": "vmouse", "x": nx, "y": ny})
+            self._emit_vmouse_paced(nx, ny, force=True)
         elif name == "lup":
             if self._left_down:
                 dur_ms = int((time.monotonic() - self._down_time) * 1000)
@@ -476,10 +494,13 @@ class ShareController:
         )
         self._on_ime_proxy_toggle(should_show, self._android_focus_text)
 
-    def _point_hits_vdd_window(self, x: float, y: float) -> bool:
+    def _point_hits_vdd_window(self, x: float, y: float, border_pad: int = 10) -> bool:
+        """Check whether `(x, y)` hits a VDD window or its ~10px outer Windows resize frame."""
         with self._tracker._lock:
             for w in self._tracker._windows_by_id.values():
-                if w.px <= x < w.px + w.pw and w.py <= y < w.py + w.ph:
+                if (w.px - border_pad) <= x < (w.px + w.pw + border_pad) and (
+                    w.py - border_pad
+                ) <= y < (w.py + w.ph + border_pad):
                     return True
         return False
 

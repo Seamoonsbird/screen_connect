@@ -12,9 +12,11 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Accessibility-backed input injector for Share Mode & native Phone Cast:
@@ -42,10 +44,16 @@ class ScreenConnectInjector(context: Context) {
     private var overlayWm: WindowManager? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private var overlayUsesA11y: Boolean = false
-    private var cursorVisible: Boolean = false
-    private var cursorX: Float = 0.5f
-    private var cursorY: Float = 0.5f
+    @Volatile private var cursorVisible: Boolean = false
+    @Volatile private var cursorX: Float = 0.5f
+    @Volatile private var cursorY: Float = 0.5f
+    private val cursorFramePending = AtomicBoolean(false)
     private var lastWarnMs: Long = 0L
+
+    private val cursorFrameCallback = Choreographer.FrameCallback {
+        cursorFramePending.set(false)
+        applyCursorOnMain()
+    }
 
     private fun screenSize(): Pair<Float, Float> {
         val geo = OrientationMonitor.currentGeometry()
@@ -209,38 +217,51 @@ class ScreenConnectInjector(context: Context) {
         }
     }
 
+    private fun applyCursorOnMain() {
+        if (!cursorVisible) return
+        val (w, h) = screenSize()
+        val px = (cursorX * (w - 1f)).toInt().coerceIn(0, (w - 1f).toInt())
+        val py = (cursorY * (h - 1f)).toInt().coerceIn(0, (h - 1f).toInt())
+        if (!ensureOverlay(px, py)) return
+        val v = overlayView ?: return
+        val p = overlayParams ?: return
+        val wm = overlayWm ?: return
+        if (p.x != px || p.y != py) {
+            p.x = px
+            p.y = py
+            runCatching { wm.updateViewLayout(v, p) }
+                .onFailure {
+                    Log.w(TAG, "updateViewLayout failed (${it.message}); recreating cursor")
+                    removeOverlayLocked()
+                    ensureOverlay(px, py)
+                }
+        }
+    }
+
     fun showCursor(x: Double, y: Double): Boolean {
-        val nx = x.toFloat().coerceIn(0f, 1f)
-        val ny = y.toFloat().coerceIn(0f, 1f)
+        cursorX = x.toFloat().coerceIn(0f, 1f)
+        cursorY = y.toFloat().coerceIn(0f, 1f)
+        cursorVisible = true
         val hasTarget = AccessibilityServiceHelper.service != null || Settings.canDrawOverlays(appContext)
-        handler.post {
-            cursorVisible = true
-            cursorX = nx
-            cursorY = ny
-            val (w, h) = screenSize()
-            val px = (nx * (w - 1f)).toInt().coerceIn(0, (w - 1f).toInt())
-            val py = (ny * (h - 1f)).toInt().coerceIn(0, (h - 1f).toInt())
-            if (!ensureOverlay(px, py)) return@post
-            val v = overlayView ?: return@post
-            val p = overlayParams ?: return@post
-            val wm = overlayWm ?: return@post
-            if (p.x != px || p.y != py) {
-                p.x = px
-                p.y = py
-                runCatching { wm.updateViewLayout(v, p) }
-                    .onFailure {
-                        Log.w(TAG, "updateViewLayout failed (${it.message}); recreating cursor")
-                        removeOverlayLocked()
-                        ensureOverlay(px, py)
-                    }
+        // Coalesce bursty vmouse updates to at most ONE WindowManager.updateViewLayout per VSYNC!
+        if (cursorFramePending.compareAndSet(false, true)) {
+            handler.post {
+                runCatching {
+                    Choreographer.getInstance().postFrameCallback(cursorFrameCallback)
+                }.onFailure {
+                    cursorFramePending.set(false)
+                    applyCursorOnMain()
+                }
             }
         }
         return hasTarget
     }
 
     fun hideCursor() {
+        cursorVisible = false
+        cursorFramePending.set(false)
         handler.post {
-            cursorVisible = false
+            runCatching { Choreographer.getInstance().removeFrameCallback(cursorFrameCallback) }
             removeOverlayLocked()
         }
     }

@@ -370,12 +370,23 @@ def nearest_supported_mode(modes: list[tuple[int, int, int]],
         # Never pick a portrait mode for a landscape request (or vice versa),
         # because ChangeDisplaySettingsEx(orientation=0) rejects portrait modes with DISP_CHANGE_BADMODE (-2)!
         orient_mismatch = 0 if ((mw >= mh) == want_landscape) else 1
+        req_short = min(width, height)
+        cand_short = min(mw, mh)
+        # CRITICAL: Never downgrade a 1080p/2K/4K 16:10 tablet to 1280x800 (~720p)
+        # just to match aspect ratio! Prioritize keeping >= 85% of requested resolution first.
+        too_small = 0 if cand_short >= int(req_short * 0.85) else 1
+        short_diff = abs(cand_short - req_short)
         aspect = abs(mw / mh - width / height) if mh else 0.0
-        # a mode smaller than the target forces cropping: rank it last
-        # within its aspect class
-        deficit = max(0, width * height - mw * mh)
-        return (0 if exact else 1, orient_mismatch, aspect, deficit,
-                abs((mhz or 0) - (hz or 0)))
+        area_diff = abs(mw * mh - width * height)
+        return (
+            0 if exact else 1,
+            orient_mismatch,
+            too_small,
+            short_diff,
+            round(aspect, 2),
+            area_diff,
+            abs((mhz or 0) - (hz or 0)),
+        )
 
     return min(modes, key=key)
 

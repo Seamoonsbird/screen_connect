@@ -705,7 +705,7 @@ fn spawn_stdin_control_loop(
                 "set_scale" => {
                     if let Some(sc) = parsed.scale {
                         let mut cfg = *cfg_tx.borrow();
-                        cfg.scale = sc.clamp(0.25, 1.0);
+                        cfg.scale = sc.clamp(0.15, 1.0);
                         let _ = cfg_tx.send(cfg);
                         let cur = *shared_rect.read().expect("capture rect lock poisoned");
                         let next = CaptureRect::with_scale(
@@ -718,6 +718,14 @@ fn spawn_stdin_control_loop(
                         );
                         *shared_rect.write().expect("capture rect lock poisoned") = next;
                         let _ = rect_tx.send(next);
+                        info!(
+                            scale = cfg.scale,
+                            src_w = next.src_width,
+                            src_h = next.src_height,
+                            out_w = next.width,
+                            out_h = next.height,
+                            "Applied stdin set_scale"
+                        );
                     }
                 }
                 "force_redraw" => {
@@ -762,7 +770,7 @@ async fn main() -> Result<()> {
     let init_cfg = StreamConfig {
         fps: cli.fps.clamp(10, 120),
         bitrate_kbps: cli.bitrate_kbps.clamp(1000, 80000),
-        scale: cli.scale.clamp(0.25, 1.0),
+        scale: cli.scale.clamp(0.15, 1.0),
     };
     let init_rect = CaptureRect::with_scale(cli.x, cli.y, init_w, init_h, init_cfg.scale, 0);
 

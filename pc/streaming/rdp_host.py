@@ -36,8 +36,20 @@ class RdpHostManager:
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._active_rect: tuple[int, int, int, int] = (0, 0, 1920, 1080)
+        self._active_output_size: tuple[int, int] = (1920, 1080)
         self._active_port: int = settings.rdp_port
         self._active_backend: str = settings.rdp_backend
+
+    @property
+    def output_size(self) -> tuple[int, int]:
+        return self._active_output_size
+
+    @staticmethod
+    def _scaled_dims(w: int, h: int, scale: float) -> tuple[int, int]:
+        sc = max(0.15, min(1.0, float(scale)))
+        ow = max(200, min(8192, int(round(w * sc)) & ~1))
+        oh = max(200, min(8192, int(round(h * sc)) & ~1))
+        return ow, oh
 
     # ---- binary discovery ---------------------------------------------------
     @staticmethod
@@ -141,6 +153,9 @@ class RdpHostManager:
                     "内置 IronRDP Server (tools/screenconnect-rdp-server.exe) 未编译或缺失。"
                 )
             self._active_port = self._settings.rdp_port
+            scale = max(0.15, min(1.0, float(self._settings.scale)))
+            out_w, out_h = self._scaled_dims(w, h, scale)
+            self._active_output_size = (out_w, out_h)
             cmd = [
                 str(exe),
                 "--bind", "0.0.0.0",
@@ -151,14 +166,14 @@ class RdpHostManager:
                 "--height", str(h),
                 "--fps", str(max(10, min(120, self._settings.fps))),
                 "--bitrate-kbps", str(max(1000, min(80000, self._settings.bitrate_kbps))),
-                "--scale", f"{max(0.25, min(1.0, self._settings.scale)):.2f}",
+                "--scale", f"{scale:.4f}",
                 "--codec", self._settings.codec or "h264",
                 "--username", self._settings.rdp_username or "screenconnect",
                 "--password", self._settings.rdp_password or "screenconnect",
             ]
             self._spawn(cmd, "ironrdp-server")
             self._wait_listening(self._active_port, timeout=4.0)
-            return self._stream_info(w, h)
+            return self._stream_info(out_w, out_h)
 
     def update_rect(self, rect: tuple[int, int, int, int]) -> bool:
         """Dynamically update capture rectangle / resolution (e.g. on Android rotation!)."""
@@ -168,11 +183,13 @@ class RdpHostManager:
                 return False
             if self._active_backend == RdpBackend.IRONRDP.value and self._proc.stdin:
                 x, y, w, h = rect
+                self._active_output_size = self._scaled_dims(w, h, self._settings.scale)
                 msg = json.dumps({"cmd": "set_rect", "x": x, "y": y, "w": w, "h": h}) + "\n"
                 try:
                     self._proc.stdin.write(msg)
                     self._proc.stdin.flush()
-                    log.info("RDP host rect updated dynamically -> (%d,%d) %dx%d", x, y, w, h)
+                    log.info("RDP host rect updated dynamically -> (%d,%d) %dx%d (out=%dx%d)",
+                             x, y, w, h, *self._active_output_size)
                     return True
                 except OSError as exc:
                     log.warning("RDP dynamic rect update failed: %s", exc)
@@ -196,14 +213,19 @@ class RdpHostManager:
             if bitrate_kbps is not None:
                 cmds.append({"cmd": "set_bitrate", "bitrate_kbps": max(1000, min(80000, int(bitrate_kbps)))})
             if scale is not None:
-                cmds.append({"cmd": "set_scale", "scale": round(max(0.25, min(1.0, float(scale))), 2)})
+                sc = round(max(0.15, min(1.0, float(scale))), 4)
+                cmds.append({"cmd": "set_scale", "scale": sc})
+                self._active_output_size = self._scaled_dims(
+                    self._active_rect[2], self._active_rect[3], sc
+                )
             if not cmds:
                 return True
             try:
                 for c in cmds:
                     self._proc.stdin.write(json.dumps(c) + "\n")
                 self._proc.stdin.flush()
-                log.info("RDP host stream params hot-updated: %s", cmds)
+                log.info("RDP host stream params hot-updated: %s (out=%dx%d)",
+                         cmds, *self._active_output_size)
                 return True
             except OSError as exc:
                 log.warning("RDP hot param update failed: %s", exc)

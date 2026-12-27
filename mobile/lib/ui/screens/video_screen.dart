@@ -112,7 +112,9 @@ class _VideoScreenState extends State<VideoScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            '${session.protocol.toUpperCase()} · ${session.liveFps} FPS',
+                            '${session.protocol.toUpperCase()}'
+                            '${session.videoW != null && session.videoH != null ? ' · ${session.videoW}×${session.videoH}' : ''}'
+                            ' · ${session.liveFps} FPS',
                             style: const TextStyle(color: Colors.white70, fontSize: 12),
                           ),
                           if (_showHud) ...[
