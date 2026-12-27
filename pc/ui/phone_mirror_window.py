@@ -33,6 +33,7 @@ from streaming.scrcpy_host import (
     AKEYCODE_ENTER,
     AKEYCODE_HOME,
     ScrcpyHost,
+    video_frame_to_rgb24,
 )
 
 log = logging.getLogger("screenconnect.ui.phone_mirror")
@@ -125,7 +126,7 @@ class _AndroidCastDecoder:
             try:
                 pkt = av.Packet(payload)
                 for frame in codec.decode(pkt):
-                    rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+                    rgb = video_frame_to_rgb24(frame)
                     fh, fw = rgb.shape[:2]
                     if (fw, fh) != last_dims:
                         last_dims = (fw, fh)

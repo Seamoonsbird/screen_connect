@@ -142,6 +142,39 @@ ACTION_MOVE = 2
 POINTER_ID_MOUSE = 0xFFFFFFFFFFFFFFFE
 
 
+# Valid FFmpeg 8 libswscale YUV colorspace / color_range enum values.
+# Huawei/Qualcomm Android 12 encoders (e.g. c2.qti.avc.encoder on DBY2-W00) can emit
+# reserved/unsupported VUI colorspace (e.g. 3/8/10+) or color_range (3), causing PyAV 19 /
+# FFmpeg 8 swscale to fail with `[Errno 129] Error number -129 occurred` (AVERROR(ENOTSUP))!
+_SWSCALE_VALID_YUV_CS = frozenset({1, 2, 4, 5, 6, 7, 9})
+_SWSCALE_VALID_RANGE = frozenset({0, 1, 2})
+
+
+def video_frame_to_rgb24(frame: av.VideoFrame) -> np.ndarray:
+    """Convert a decoded PyAV VideoFrame to a C-contiguous RGB888 numpy array,
+    sanitizing reserved/unsupported VUI color metadata that breaks FFmpeg 8 swscale."""
+    try:
+        cs = getattr(frame, "colorspace", 2)
+        cr = getattr(frame, "color_range", 0)
+        fmt_name = getattr(frame.format, "name", "")
+        if fmt_name.startswith("yuv") or fmt_name.startswith("nv"):
+            if cs not in _SWSCALE_VALID_YUV_CS:
+                frame.colorspace = 1  # BT.709
+        elif cs not in _SWSCALE_VALID_YUV_CS and cs != 0:
+            frame.colorspace = 2  # UNSPECIFIED
+        if cr not in _SWSCALE_VALID_RANGE:
+            frame.color_range = 1  # MPEG / limited
+    except Exception:
+        pass
+    try:
+        return np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+    except OSError:
+        # Hard fallback: force safe BT.709 / MPEG tags and retry once
+        frame.colorspace = 1
+        frame.color_range = 1
+        return np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+
+
 def _detect_scrcpy_jar_version(jar_path: Path) -> str:
     """Inspect BuildConfig/manifest inside scrcpy-server jar for exact version."""
     try:
@@ -601,7 +634,7 @@ class ScrcpyHost:
                 try:
                     pkt = av.Packet(data)
                     for frame in ctx.decode(pkt):
-                        rgb = np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
+                        rgb = video_frame_to_rgb24(frame)
                         fh, fw = rgb.shape[0], rgb.shape[1]
                         decoded_frames += 1
                         if decoded_frames == 1:
