@@ -36,6 +36,7 @@ class WsServer(QObject):
     clipboard_acked = Signal(str)          # hash
     focus_reported = Signal(bool, str)     # (editable, current_text) from Android Accessibility
     share_win_input = Signal(dict)         # touch/click on floating Windows app overlay
+    pad_event = Signal(dict)
     stream_params_updated = Signal(dict)   # settings changed on Android
     moonlight_pin_reported = Signal(dict)  # {pin, name}
     phone_frame_received = Signal(int, int, int, bytes)  # (flags, w, h, annex_b_bytes)
@@ -150,6 +151,8 @@ class WsServer(QObject):
                 bool(data.get("editable", False)),
                 str(data.get("text", "")),
             )
+        elif t in ("pad_input", "pad_return"):
+            self.pad_event.emit(data)
         elif t == "share_win_input":
             self.share_win_input.emit(data)
         elif t == "stream_params":

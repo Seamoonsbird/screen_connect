@@ -86,9 +86,14 @@ ScreenConnect 将 **控制信令（WebSocket `:8765`）** 与 **高带宽主画�
   - `vclick` / `vdrag` / `vwheel` / `vnav`：触发无障碍点击、拖拽、滚动与系统导航（`back|home|recents`）
   - `vkey`：`{"t":"vkey","name":"Enter","text":""}`（键盘/IME 文本提交）
   - `share_windows`：跨屏 Windows 窗口归一化矩形与层级列表
+  - `pad_session`：`{"t":"pad_session","id":"<session>","name":"notes","w":1616,"h":1080}`。移入成功或显示尺寸变化时下发，`id:null` 结束。安卓默认只显示可拖动的悬浮入口，不切换前台应用。
 - **Android → PC**：
   - `focus`：`{"t":"focus","editable":true}`（安卓输入框焦点状态变化）
   - `share_win_input`：`{"t":"share_win_input","id":12345,"type":"down|move|up|wheel","x":0.5,"y":0.5,"button":1}`
+  - `pad_input`：`{"t":"pad_input","session":"<session>","phase":"down","tool":"pen","id":0,"x":0.5,"y":0.25,"pressure":0.6,"orientation":0.1,"tilt":0.3,"buttons":0}`。坐标和压力归一化，角度用弧度，按钮保留 Android 触笔侧键位。工具为 `pen|finger|eraser`，触点编号 0–9。阶段为 `down|move|up|hover|exit|cancel`，取消时仅需要会话和阶段。
+  - `pad_return`：`{"t":"pad_return","session":"<session>"}` 请求移回。
+
+只有电脑端可以发起移入。PC 通过 ADB 将原任务移入命名的 scrcpy 虚拟屏，视频和鼠标沿用 scrcpy。PC 只处理当前会话的数位板事件，将坐标换算为像素后写入 ADB 子进程的标准输入。该进程从已安装客户端 APK 加载 `PadInput`，启动时校验非零显示编号、名称和 shell 所有者。输入消息不能指定显示屏。关窗时停止输入、尝试移回原任务，再释放虚拟屏。
 
 ### 3.4 手机原生投屏与 Moonlight 配对
 

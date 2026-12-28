@@ -141,10 +141,13 @@ class InputBridge {
   }
 
   // ---- Share Mode Floating PC Windows ----
-  static void bindShareOverlayInput(void Function(Map<String, dynamic> ev) onInput) {
+  static void bindShareOverlayInput(void Function(Map<String, dynamic> ev) onInput,
+      {required void Function(Map<String, dynamic>) onPadSample}) {
     _shareOverlayChannel.setMethodCallHandler((MethodCall call) async {
       if (call.method == 'input' && call.arguments is Map) {
         onInput(Map<String, dynamic>.from(call.arguments as Map));
+      } else if (call.method == 'padSample' && call.arguments is Map) {
+        onPadSample(Map<String, dynamic>.from(call.arguments as Map));
       }
     });
   }
@@ -164,6 +167,21 @@ class InputBridge {
         'bytes': jpegBytes,
       });
     } catch (_) {}
+  }
+
+  static Future<bool> setFloatingPad(String? id, double aspect) async {
+    try {
+      return await _shareOverlayChannel.invokeMethod<bool>('floatingPad', {
+        'id': id ?? '', 'aspect': aspect,
+      }) ?? false;
+    } catch (e) {
+      AppLogger.instance.warn('SHARE', 'floatingPad failed', '$e');
+      return false;
+    }
+  }
+
+  static Future<void> setPadVisible(bool visible) async {
+    await _shareOverlayChannel.invokeMethod('padVisible', visible);
   }
 
   static Future<void> clearShareWindows() async {

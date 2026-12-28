@@ -122,7 +122,7 @@ class WsClient {
     final t = msg['t'];
     if (s != null && s.readyState == WebSocket.open) {
       s.add(jsonEncode(msg));
-      AppLogger.instance.debug(_tag, 'send', 't=$t');
+      if (t != 'pad_input') AppLogger.instance.debug(_tag, 'send', 't=$t');
     } else {
       AppLogger.instance.warn(_tag, 'send dropped (not open)', 't=$t');
     }

@@ -172,6 +172,7 @@ class _PhoneCanvas(QWidget):
         super().__init__(parent)
         self._image: QImage | None = None
         self._draw_rect = QRect()
+        self.pad_cursor: tuple[float, float] | None = None
         self._pressed = False
         self._press_norm: tuple[float, float] | None = None
         self._scrcpy: ScrcpyHost | None = None
@@ -232,6 +233,13 @@ class _PhoneCanvas(QWidget):
         self._draw_rect = QRect(dx, dy, dw, dh)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.drawImage(self._draw_rect, img)
+        if self.pad_cursor is not None:
+            x, y = self.pad_cursor
+            point = QPoint(dx + round(x * dw), dy + round(y * dh))
+            p.setPen(Qt.GlobalColor.black)
+            p.drawEllipse(point, 7, 7)
+            p.setPen(Qt.GlobalColor.white)
+            p.drawEllipse(point, 6, 6)
         if self._lock_overlay_text:
             p.fillRect(self.rect(), QColor(0, 0, 0, 175))
             font = QFont(p.font())
@@ -396,6 +404,8 @@ class PhoneMirrorWindow(QWidget):
     open_in_new_window = Signal()          # main mirror top bar "↗ 新窗口打开" button
     source_switch_requested = Signal(str)  # "scrcpy" | "android_cast"
     input_activity = Signal(str)           # "mouse" | "keyboard"
+    pad_size_changed = Signal(int, int)
+    pad_failed = Signal(str)
 
     def __init__(
         self,
@@ -728,6 +738,9 @@ class PhoneMirrorWindow(QWidget):
             self._ws_sender({"t": "vnav", "action": action})
 
     def _update_source_buttons(self) -> None:
+        show_system_nav = not self._is_child and self._active_source != "app_cast"
+        self._btn_home.setVisible(show_system_nav)
+        self._btn_recents.setVisible(show_system_nav)
         show_new_win = (not self._is_child) and self._active_source == "scrcpy"
         self._new_win_btn.setVisible(show_new_win)
         self._split_line.setVisible(show_new_win)
@@ -765,6 +778,7 @@ class PhoneMirrorWindow(QWidget):
         lock_orientation: bool = False,
         follow_window_aspect: bool = False,
         target_short_edge: int = 1080,
+        preserve_task: bool = False,
     ) -> None:
         self.stop_mirror()
         self._active_source = source_tag
@@ -784,6 +798,7 @@ class PhoneMirrorWindow(QWidget):
                 "提示：此窗口不受安卓设备陀螺仪控制，拖动窗口边缘即可实时改变比例与横竖屏布局"
             )
         else:
+            self.setWindowTitle("ScreenConnect · 安卓设备镜像")
             self._display_label = "安卓设备"
             self._title_lbl.setText(f"scrcpy · 连接 {serial}…")
             self._canvas.set_placeholder("正在通过 ADB scrcpy 连接安卓设备画面…")
@@ -802,6 +817,7 @@ class PhoneMirrorWindow(QWidget):
             app_title=app_title,
             vd_name=vd_name,
             lock_orientation=lock_orientation,
+            preserve_task=preserve_task,
         )
         self._scrcpy = host
         self._canvas.set_scrcpy(host)
@@ -814,6 +830,7 @@ class PhoneMirrorWindow(QWidget):
 
     def start_android_cast(self, send_json: Callable[[dict], None], max_fps: int = 60) -> None:
         self.stop_mirror()
+        self.setWindowTitle("ScreenConnect · 安卓设备镜像")
         self._active_source = "android_cast"
         self._target_fps = max(10, min(120, int(max_fps)))
         self._display_label = "原生投屏"
@@ -867,7 +884,12 @@ class PhoneMirrorWindow(QWidget):
         else:
             self._canvas.set_lock_overlay("")
 
+    def set_pad_cursor(self, point: tuple[float, float] | None) -> None:
+        self._canvas.pad_cursor = point
+        self._canvas.update()
+
     def stop_mirror(self) -> None:
+        self.set_pad_cursor(None)
         self._resize_timer.stop()
         self._follow_window_aspect = False
         self._canvas.set_lock_overlay("")
@@ -952,6 +974,8 @@ class PhoneMirrorWindow(QWidget):
         self._scrcpy.send_resize_display(tw, th)
 
     def _on_meta_ui(self, name: str, w: int, h: int) -> None:
+        if self._active_source == "app_cast" and w > 0 and h > 0:
+            self.pad_size_changed.emit(w, h)
         if name:
             self._display_label = name
         if (w, h) != self._last_video_size and w > 0 and h > 0:
@@ -962,6 +986,8 @@ class PhoneMirrorWindow(QWidget):
 
     def _on_error_ui(self, msg: str) -> None:
         self._title_lbl.setText(f"安卓设备镜像错误：{msg[:44]}")
+        if self._active_source == "app_cast":
+            self.pad_failed.emit(msg)
 
     def closeEvent(self, event) -> None:
         if self._is_child:

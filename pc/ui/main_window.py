@@ -42,6 +42,7 @@ from models import (
     tier_short_edge,
 )
 from streaming import MoonlightHostManager, RdpHostManager
+from streaming.app_pad import AppPad
 from transport.server import WsServer
 from virtual_display import VirtualDisplaySession
 from .ime_proxy import WindowsImeProxyWindow
@@ -57,6 +58,7 @@ class _UiRelay(QObject):
     ime_proxy_toggle = Signal(bool, str)
     wireless_adb_done = Signal(bool, str)
     continuity_app_detected = Signal(str, str)  # (serial, package_or_empty)
+    pad_changed = Signal(object, str, str)
     adb_screen_state = Signal(bool, bool)       # (locked, screen_on) fallback poll
 
 
@@ -82,6 +84,8 @@ class MainWindow(FluentWindow):
         self._relay.ime_proxy_toggle.connect(self._toggle_ime_proxy)
         self._relay.wireless_adb_done.connect(self._on_wireless_adb_done)
         self._relay.continuity_app_detected.connect(self._on_continuity_app_detected)
+        self._relay.pad_changed.connect(self._on_pad_changed)
+        self._pad: AppPad | None = None
         self._relay.adb_screen_state.connect(self._on_device_screen_state)
 
         self.share = ShareController(
@@ -105,6 +109,8 @@ class MainWindow(FluentWindow):
             always_on_top=self.settings.phone_mirror_always_on_top
         )
         self._phone_win.closed_by_user.connect(self._on_phone_window_closed)
+        self._phone_win.pad_size_changed.connect(self._on_pad_size)
+        self._phone_win.pad_failed.connect(self._on_pad_failure)
         self._phone_win.open_in_new_window.connect(self._on_open_foreground_app_new_window)
         self._phone_win.source_switch_requested.connect(self._on_phone_source_switch)
         self._phone_win.input_activity.connect(self._on_phone_input_activity)
@@ -184,6 +190,7 @@ class MainWindow(FluentWindow):
         self.host.clipboard_acked.connect(self.clipboard.on_remote_ack)
         self.host.focus_reported.connect(self.share.on_android_focus)
         self.host.share_win_input.connect(self._on_share_win_input)
+        self.host.pad_event.connect(self._on_pad_event)
         self.host.stream_params_updated.connect(self._on_tablet_stream_params)
         self.host.moonlight_pin_reported.connect(self._on_tablet_moonlight_pin)
         self.host.phone_frame_received.connect(self._phone_win.feed_android_cast_frame)
@@ -620,7 +627,88 @@ class MainWindow(FluentWindow):
 
         threading.Thread(target=work, daemon=True, name="adb-lock-poll").start()
 
+    def toggle_app_pad(self) -> None:
+        if self._mode != Mode.SHARE or not self._connected:
+            return
+        if self._pad is not None:
+            self._stop_phone_window()
+            return
+        if self._phone_win.active_source:
+            return
+        devices = list_devices()
+        if len(devices) != 1:
+            InfoBar.warning("需要一台已授权的 ADB 设备", "请连接目标设备并断开其他调试设备。",
+                            duration=4500, parent=self)
+            return
+        self._pad = AppPad(devices[0], self._relay.pad_changed.emit)
+        self.conn_page.set_pad_active(True)
+        self._pad.start()
+
+    def _on_pad_changed(self, pad: AppPad, state: str, message: str) -> None:
+        if self._pad is not pad:
+            return  # Late result from a cancelled transfer.
+        if state == "error":
+            self._on_pad_failure(message)
+        elif state == "open":
+            w, h = compute_tier_dimensions(self.settings.phone_mirror_resolution,
+                                           self._tablet_w, self._tablet_h)
+            pad.size = (w, h)
+            dpi = max(120, min(480, round(min(w, h) * 160 / (640 if w >= h else 411))))
+            try:
+                self._phone_win.start_mirror(
+                    serial=pad.serial, source_tag="app_cast", max_size=0,
+                    bitrate_mbps=self.settings.phone_mirror_bitrate_mbps,
+                    max_fps=self.settings.phone_mirror_max_fps,
+                    scid=0x1A2B3C51, local_port=27187, vd_name=pad.name,
+                    new_display=f"{w}x{h}/{dpi}", preserve_task=True,
+                    app_package=pad.task.package, app_title=pad.task.package.split(".")[-1],
+                    lock_orientation=True, follow_window_aspect=True, target_short_edge=min(w, h),
+                )
+            except Exception as exc:
+                self._on_pad_failure(str(exc))
+        elif state == "ready":
+            self._publish_pad()
+
+    def _on_pad_failure(self, message: str) -> None:
+        if self._pad is not None:
+            self._stop_phone_window()
+            InfoBar.error("应用移入失败", message, duration=5500, parent=self)
+
+    def _on_pad_size(self, w: int, h: int) -> None:
+        pad = self._pad
+        if pad is not None and pad.size != (w, h):
+            pad.send({"session": pad.token, "phase": "cancel"})
+            self._phone_win.set_pad_cursor(None)
+            pad.size = (w, h)
+            self._publish_pad()
+
+    def _publish_pad(self) -> None:
+        pad = self._pad
+        if pad is not None and pad.ready:
+            self.host.send_json({"t": "pad_session", "id": pad.token,
+                                 "name": pad.task.package.split(".")[-1],
+                                 "w": pad.size[0], "h": pad.size[1]})
+
+    def _on_pad_event(self, data: dict) -> None:
+        pad = self._pad
+        if not pad or not pad.ready or data.get("session") != pad.token:
+            return
+        if data["t"] == "pad_return":
+            self._stop_phone_window()
+        elif pad.send(data):
+            point = None
+            if data["phase"] in ("down", "move", "hover"):
+                point = (min(1, max(0, data["x"])), min(1, max(0, data["y"])))
+                self._input_counts["touch" if data["tool"] == "finger" else "pen"] += 1
+            self._phone_win.set_pad_cursor(point)
+
     def _stop_phone_window(self, *, notify: bool = True) -> None:
+        pad, self._pad = self._pad, None
+        if pad is not None:
+            if self._connected:
+                self.host.send_json({"t": "pad_session", "id": None})
+            pad.stop()
+            self.conn_page.set_pad_active(False)
         if notify and self._connected and self._phone_win.active_source == "android_cast":
             self.host.send_json({"t": "phone_cast", "action": "stop"})
         self._phone_win.stop_mirror()
@@ -645,6 +733,8 @@ class MainWindow(FluentWindow):
 
     def _on_phone_source_switch(self, source: str) -> None:
         if self._mode == Mode.SHARE:
+            if self._pad is not None:
+                return
             # Keep this app on the physical Android display. Never move it
             # to a scrcpy virtual display or change standalone mirror settings.
             if source == "android_cast" and self._connected and not self._phone_win.active_source:

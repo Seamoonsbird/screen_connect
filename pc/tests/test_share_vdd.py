@@ -76,7 +76,7 @@ class DriverTests(unittest.TestCase):
 
 class ShareTests(unittest.TestCase):
     def test_reverse_window_close_does_not_leave_share(self):
-        w = Mock(_mode=Mode.SHARE, _connected=True)
+        w = Mock(_mode=Mode.SHARE, _connected=True, _pad=None)
         w._phone_win.active_source = ""
         w._stop_phone_window = lambda **kw: MainWindow._stop_phone_window(w, **kw)
         MainWindow._on_phone_source_switch(w, "android_cast")

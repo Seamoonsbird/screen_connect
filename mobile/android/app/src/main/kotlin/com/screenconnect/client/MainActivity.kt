@@ -45,6 +45,7 @@ class MainActivity : FlutterActivity() {
     private var phoneCastChannel: MethodChannel? = null
     private var orientationChannel: MethodChannel? = null
     private var shareOverlayChannel: MethodChannel? = null
+    private var floatingPad: FloatingPad? = null
     private var clipboardChannel: MethodChannel? = null
     private var focusChannel: MethodChannel? = null
     private var nativeLogChannel: MethodChannel? = null
@@ -115,6 +116,7 @@ class MainActivity : FlutterActivity() {
         }
         OrientationMonitor.setListener { geo ->
             runOnUiThread {
+                floatingPad?.refresh()
                 runCatching {
                     orientationChannel?.invokeMethod(
                         "changed",
@@ -135,9 +137,20 @@ class MainActivity : FlutterActivity() {
         }
 
         // Share Mode floating PC windows (`TYPE_APPLICATION_OVERLAY`)
+        floatingPad = FloatingPad(this) { sample ->
+            shareOverlayChannel?.invokeMethod("padSample", sample)
+        }
         shareOverlayChannel = MethodChannel(messenger, "screenconnect/share_overlay").apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "floatingPad" -> result.success(floatingPad?.configure(
+                        call.argument<String>("id") ?: "",
+                        call.argument<Number>("aspect")?.toDouble() ?: 1.0,
+                    ) == true)
+                    "padVisible" -> {
+                        ShareOverlayManager.setPadVisible(call.arguments == true)
+                        result.success(true)
+                    }
                     "updateWindows" -> {
                         @Suppress("UNCHECKED_CAST")
                         val list = call.arguments as? List<Map<String, Any>> ?: emptyList()
@@ -471,6 +484,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        floatingPad?.remove()
+        floatingPad = null
+        ShareOverlayManager.setPadVisible(false)
         keepScreenOn(false, false)
         pendingCastRequest = null
         PhoneCastService.stop(this)

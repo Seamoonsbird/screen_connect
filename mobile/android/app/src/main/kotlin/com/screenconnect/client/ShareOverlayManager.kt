@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -54,6 +55,14 @@ object ShareOverlayManager {
         Thread(r, "sc-share-win-decode").apply { isDaemon = true }
     }
     private val windows = ConcurrentHashMap<Long, FloatingWin>()
+    private var padVisible = false
+
+    fun setPadVisible(visible: Boolean) {
+        padVisible = visible
+        for (win in windows.values) {
+            win.container.visibility = if (visible) View.GONE else View.VISIBLE
+        }
+    }
     private val pendingFrames = ConcurrentHashMap<Long, ByteArray>()
     @Volatile private var inputCallback: ((Map<String, Any>) -> Unit)? = null
     @Volatile private var lastPermWarnMs: Long = 0L
@@ -323,6 +332,7 @@ object ShareOverlayManager {
         }
 
         return try {
+            if (padVisible) container.visibility = View.GONE
             wm.addView(container, params)
             winObj
         } catch (e: Exception) {

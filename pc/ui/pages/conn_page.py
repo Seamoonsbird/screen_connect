@@ -71,7 +71,7 @@ class ConnPage(QWidget):
         Mode.PHONE_MIRROR: "安卓设备镜像：将安卓设备画面投到 PC 无边框窗口，支持顶部「↗ 新窗口打开」流转",
         Mode.PC_MIRROR: "电脑镜像：将选中的 PC 显示器按原始比例投屏到安卓设备，支持手写笔、触控与滚轮",
         Mode.EXTEND: "拓展：创建自适应比例的 Parsec 虚拟屏并投屏到安卓设备，旋转时同步旋转虚拟屏",
-        Mode.SHARE: "将电脑窗口拖到右侧虚拟屏，即可在安卓上操作。也可同时把安卓应用共享到电脑，手机仍能直接触控。",
+        Mode.SHARE: "将电脑窗口拖到虚拟屏即可在安卓上操作。安卓应用全屏打开后可通过 ADB 移入电脑。安卓仍可打开其他应用，点悬浮的「笔」可控制已移入的应用。",
     }
 
     def __init__(self, win) -> None:
@@ -121,7 +121,12 @@ class ConnPage(QWidget):
         self.hint.setWordWrap(True)
         ml.addWidget(self.hint)
 
-        self.share_cast_btn = PushButton("共享安卓应用到电脑", mode_card)
+        self.pad_btn = PrimaryPushButton("移入安卓前台应用 · 数位板", mode_card)
+        self.pad_btn.setVisible(False)
+        self.pad_btn.setEnabled(False)
+        self.pad_btn.clicked.connect(self._win.toggle_app_pad)
+        ml.addWidget(self.pad_btn)
+        self.share_cast_btn = PushButton("仅镜像安卓画面（保留本机显示）", mode_card)
         self.share_cast_btn.setVisible(False)
         self.share_cast_btn.setEnabled(False)
         self.share_cast_btn.clicked.connect(self._win.toggle_share_cast)
@@ -307,6 +312,7 @@ class ConnPage(QWidget):
 
     def _update_mode_protocol_visibility(self, mode: Mode) -> None:
         self.share_cast_btn.setVisible(mode == Mode.SHARE)
+        self.pad_btn.setVisible(mode == Mode.SHARE)
         if mode in (Mode.PC_MIRROR, Mode.EXTEND):
             self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓设备）：")
             self.pc_proto_seg.setVisible(True)
@@ -474,9 +480,15 @@ class ConnPage(QWidget):
         label.setStyleSheet(f"color: {color};")
 
     def set_share_cast_active(self, active: bool) -> None:
-        self.share_cast_btn.setText("停止安卓投屏" if active else "共享安卓应用到电脑")
+        self.share_cast_btn.setText("停止安卓投屏" if active else "仅镜像安卓画面（保留本机显示）")
+        self.pad_btn.setEnabled(not active and self._win._connected)
+
+    def set_pad_active(self, active: bool) -> None:
+        self.pad_btn.setText("移回安卓本机" if active else "移入安卓前台应用 · 数位板")
+        self.share_cast_btn.setEnabled(not active and self._win._connected)
 
     def set_connected(self, connected: bool, name: str) -> None:
+        self.pad_btn.setEnabled(connected)
         self.share_cast_btn.setEnabled(connected)
         if connected:
             self._set_colored(self.status_value, f"已连接 · {name}", "#21a366")

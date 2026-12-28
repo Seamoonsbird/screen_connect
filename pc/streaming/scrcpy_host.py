@@ -287,6 +287,7 @@ class ScrcpyHost:
         app_title: str = "",
         vd_name: str = "",
         lock_orientation: bool = False,
+        preserve_task: bool = False,
     ) -> None:
         self._serial = serial
         self._on_frame = on_frame
@@ -302,6 +303,7 @@ class ScrcpyHost:
         self._app_title = app_title.strip()
         self._vd_name = vd_name.strip()
         self._lock_orientation = bool(lock_orientation)
+        self._preserve_task = preserve_task
 
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
@@ -546,7 +548,7 @@ class ScrcpyHost:
             srv_args.extend([
                 f"new_display={self._new_display}",
                 "flex_display=true",
-                "vd_destroy_content=true",
+                "vd_destroy_content=false" if self._preserve_task else "vd_destroy_content=true",
                 "vd_system_decorations=false",
             ])
             if self._vd_name:

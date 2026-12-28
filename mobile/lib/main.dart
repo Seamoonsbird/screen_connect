@@ -10,6 +10,7 @@ import 'services/input_bridge.dart';
 import 'services/ws_client.dart';
 import 'ui/screens/connection_screen.dart';
 import 'ui/screens/log_screen.dart';
+import 'ui/screens/pad_screen.dart';
 import 'ui/screens/settings_screen.dart';
 import 'ui/screens/video_screen.dart';
 import 'ui/theme.dart';
@@ -106,6 +107,48 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   String imeMode = 'android';
   String phoneMirrorSource = 'scrcpy'; // 'scrcpy' | 'android_cast'
   bool phoneCastRunning = false;
+  String? padId;
+  String padName = '';
+  double padAspect = 1;
+  bool padVisible = false;
+  bool floatingEnabled = true;
+  bool floatingAvailable = true;
+  late final PadGestures _floatingGestures = PadGestures((packet) {
+    if (connected && mode == ConnectMode.share && padId != null) {
+      ws.sendJson({'t': 'pad_input', 'session': padId, ...packet});
+    }
+  });
+
+  Future<void> _syncFloatingPad() async {
+    _floatingGestures.cancel();
+    final id = floatingEnabled && !padVisible ? padId : null;
+    final ok = await InputBridge.setFloatingPad(id, padAspect);
+    if (id != null && id == padId && floatingEnabled && !padVisible &&
+        floatingAvailable != ok) {
+      floatingAvailable = ok;
+      notifyListeners();
+    }
+  }
+
+  void enableFloatingPad(bool enabled) {
+    floatingEnabled = enabled;
+    unawaited(_syncFloatingPad());
+    notifyListeners();
+  }
+
+  void showPad(bool visible) {
+    padVisible = visible && padId != null;
+    unawaited(_syncFloatingPad());
+    notifyListeners();
+  }
+
+  void _clearPad() {
+    if (padId == null) return;
+    _floatingGestures.cancel();
+    padId = null;
+    padVisible = false;
+    unawaited(InputBridge.setFloatingPad(null, padAspect));
+  }
   Timer? _screenLease;
   int rdpPort = 3390;
   int moonlightHttpPort = 47989;
@@ -143,7 +186,13 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (padVisible && (state == AppLifecycleState.hidden || state == AppLifecycleState.paused)) {
+      showPad(false);
+    }
     if (state == AppLifecycleState.resumed && connected && mode != ConnectMode.closed) {
+      if (padId != null && floatingEnabled && !floatingAvailable) {
+        unawaited(_syncFloatingPad());
+      }
       // Catch-up clipboard check when returning to foreground
       _pollClipboardOnce();
     }
@@ -237,6 +286,10 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     InputBridge.bindShareOverlayInput((ev) {
       if (connected && mode == ConnectMode.share) {
         ws.sendJson({'t': 'share_win_input', ...ev});
+      }
+    }, onPadSample: (sample) {
+      if (padId != null && sample['session'] == padId && !padVisible && floatingEnabled) {
+        _floatingGestures.floatingInput(sample);
       }
     });
 
@@ -369,6 +422,25 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
           final list = (data['windows'] as List?) ?? const [];
           await InputBridge.updateShareWindows(list);
         }
+
+      case 'pad_session':
+        if (mode != ConnectMode.share || !connected) return;
+        final id = data['id'] as String?;
+        if (id == null) {
+          _clearPad();
+        } else {
+          if (padId != id) {
+            _clearPad();
+            floatingEnabled = true;
+            floatingAvailable = true;
+            padVisible = false;
+          }
+          padId = id;
+          padName = data['name'] as String? ?? '安卓应用';
+          padAspect = ((data['w'] as num) / (data['h'] as num)).clamp(0.1, 10.0);
+          unawaited(_syncFloatingPad());
+        }
+        notifyListeners();
 
       case 'cross':
         final to = data['to']?.toString() ?? 'pc';
@@ -562,6 +634,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _onModeTransition(String prev, String next) async {
+    if (next != ConnectMode.share) _clearPad();
     if ((prev == ConnectMode.phoneMirror || prev == ConnectMode.share) &&
         next != ConnectMode.phoneMirror) {
       phoneCastRunning = false;
@@ -649,6 +722,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _cleanupLocalMode() async {
+    _clearPad();
     _syncScreenAwake();
     _stopClipboardPoll();
     phoneCastRunning = false;
@@ -836,6 +910,18 @@ class _RootScreenState extends State<RootScreen> {
         // (zero floating window / overlay permission required!)
         if (session.connected && session.isStreamingMode) {
           return const VideoScreen();
+        }
+        final id = session.padId;
+        if (session.connected && session.mode == ConnectMode.share &&
+            session.padVisible && id != null) {
+          return PadScreen(
+            key: ValueKey(id),
+            aspect: session.padAspect,
+            name: session.padName,
+            send: (packet) => session.ws.sendJson({'t': 'pad_input', 'session': id, ...packet}),
+            minimize: () => session.showPad(false),
+            restore: () => session.ws.sendJson({'t': 'pad_return', 'session': id}),
+          );
         }
         return Scaffold(
           body: IndexedStack(

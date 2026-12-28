@@ -596,13 +596,36 @@ class _ModeCard extends StatelessWidget {
             ],
             if (connected && current == ConnectMode.share) ...[
               const SizedBox(height: 12),
-              const Text('电脑窗口可拖到右侧虚拟屏。共享安卓应用后，仍可在手机上直接操作它。'),
-              const SizedBox(height: 8),
-              FilledButton.tonalIcon(
-                onPressed: session.triggerNativeAppCast,
-                icon: Icon(phoneCastRunning ? Icons.stop : Icons.cast, size: 18),
-                label: Text(phoneCastRunning ? '停止安卓投屏' : '共享安卓应用到电脑'),
-              ),
+              if (session.padId != null) ...[
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('悬浮数位板'),
+                  subtitle: Text(!session.floatingEnabled
+                      ? '仍可在电脑窗口操作已移入的应用'
+                      : session.floatingAvailable
+                          ? '可以打开其他应用。轻点蓝色「笔」展开，拖动可换位置。'
+                          : '请允许悬浮窗，或使用全屏数位板'),
+                  value: session.floatingEnabled,
+                  onChanged: session.enableFloatingPad,
+                ),
+                FilledButton.icon(
+                  icon: const Icon(Icons.draw),
+                  label: Text('全屏数位板 · ${session.padName}'),
+                  onPressed: () => session.showPad(true),
+                ),
+                OutlinedButton(
+                  onPressed: () => session.ws.sendJson({'t': 'pad_return', 'session': session.padId}),
+                  child: const Text('将应用移回本机'),
+                ),
+              ] else ...[
+                const Text('先全屏打开应用，再点电脑端「移入安卓前台应用」。需授权 ADB。移入后可打开其他应用，轻点悬浮的「笔」即可控制电脑里的应用。'),
+                const SizedBox(height: 8),
+                FilledButton.tonalIcon(
+                  onPressed: session.triggerNativeAppCast,
+                  icon: Icon(phoneCastRunning ? Icons.stop : Icons.cast, size: 18),
+                  label: Text(phoneCastRunning ? '停止安卓投屏' : '仅镜像应用或整屏（保留本机画面）'),
+                ),
+              ],
             ],
             if (connected && current == ConnectMode.phoneMirror) ...[
               const SizedBox(height: 12),
