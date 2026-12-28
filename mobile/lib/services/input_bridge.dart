@@ -172,6 +172,17 @@ class InputBridge {
     } catch (_) {}
   }
 
+  static Future<void> keepScreenOn(bool enabled, {required bool background}) async {
+    try {
+      await _serviceChannel.invokeMethod('keepScreenOn', {
+        'enabled': enabled,
+        'background': background,
+      });
+    } catch (e) {
+      AppLogger.instance.warn(_tag, 'keepScreenOn failed', '$e');
+    }
+  }
+
   // ---- Foreground Service (Share Mode background persistence) ----
   static Future<void> startForegroundService() async {
     try {

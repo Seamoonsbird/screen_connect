@@ -844,11 +844,10 @@ class PhoneMirrorWindow(QWidget):
         if self._active_source != "android_cast":
             return
         st = str(data.get("state", ""))
-        if st == "started":
+        if st in ("started", "resized"):
             w, h = int(data.get("w", 0)), int(data.get("h", 0))
             if w > 0 and h > 0:
-                self._last_video_size = (w, h)
-                self._refresh_title_text()
+                self._on_meta_ui("", w, h)
         elif st == "denied":
             self._title_lbl.setText("原生投屏已取消")
             self._canvas.clear_image("安卓设备端取消了屏幕/应用共享授权\n\n可重新切回「安卓应用投屏」重试，或切换到「scrcpy」")
@@ -965,9 +964,12 @@ class PhoneMirrorWindow(QWidget):
         self._title_lbl.setText(f"安卓设备镜像错误：{msg[:44]}")
 
     def closeEvent(self, event) -> None:
-        self.stop_mirror()
         if self._is_child:
+            self.stop_mirror()
             self.child_closed.emit(self)
         else:
+            # The owner needs active_source to stop MediaProjection on Android.
             self.closed_by_user.emit()
+            if self._active_source:
+                self.stop_mirror()
         super().closeEvent(event)

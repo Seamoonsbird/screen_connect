@@ -57,6 +57,10 @@ class _Reg:
     def open_slot(self, hkey, slot: int, writable: bool = False):
         """Open (or create) a slot key like ...\\vdd\\3. Returns a handle or
         None when the slot does not exist (read mode)."""
+        if hkey is None:
+            if writable:
+                raise OSError("Parsec VDD 注册表键未打开，无法写入预设")
+            return None
         access = winreg.KEY_WRITE if writable else winreg.KEY_READ
         try:
             if writable:
@@ -97,6 +101,12 @@ def list_presets() -> list[dict]:
         hkey = _reg.open(writable=False)
     except OSError:
         return presets  # not installed / no presets yet
+    if hkey is None:
+        # A fresh Parsec VDD install does not create SOFTWARE\Parsec\vdd
+        # until someone writes a preset. Read mode reports that as None;
+        # treating None as a valid HKEY made every extend/share attempt
+        # fail with "None is not a valid HKEY in this context".
+        return presets
     try:
         for slot in range(MAX_SLOTS):
             sub = _reg.open_slot(hkey, slot)

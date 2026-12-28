@@ -99,14 +99,20 @@ class WsClient {
         // once for the app's lifetime. A closed controller makes every
         // later reconnect die with StateError on the first frame
         // (retry-after-drop flows, e.g. lock/unlock mid-mirror).
-        _closedController.add(null);
+        if (_socket == socket) {
+          _socket = null;
+          _closedController.add(null);
+        }
       },
       onError: (Object e) {
         AppLogger.instance.error(_tag, 'socket error', '${e.runtimeType}: $e');
         // Route the error through closedStream (session handles it);
         // do not addError to the data controllers — their sole listener
         // has no error handler and would surface as an unhandled error.
-        _closedController.addError(e);
+        if (_socket == socket) {
+          _socket = null;
+          _closedController.add(null);
+        }
       },
     );
   }

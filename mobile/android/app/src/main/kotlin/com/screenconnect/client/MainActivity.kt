@@ -14,10 +14,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
 import java.io.File
@@ -52,8 +54,26 @@ class MainActivity : FlutterActivity() {
     private var pendingCastMaxFps: Int = 60
     private var pendingCastMaxSize: Int = 1920
 
-    companion object {
-        private const val REQ_MEDIA_PROJECTION = 4091
+    private var castRequest = 4091
+    private var pendingCastRequest: Int? = null
+    private var screenLock: PowerManager.WakeLock? = null
+
+    @Suppress("DEPRECATION")
+    private fun keepScreenOn(enabled: Boolean, background: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (enabled) window.addFlags(flag) else window.clearFlags(flag)
+        // The activity is covered by the app selected for sharing. A window
+        // flag alone no longer applies then. Never wake a locked device.
+        if (enabled && background) {
+            val lock = screenLock ?: getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "ScreenConnect:Sharing")
+                .apply { setReferenceCounted(false) }
+            screenLock = lock
+            lock.acquire(5 * 60_000L)
+        } else {
+            screenLock?.let { if (it.isHeld) it.release() }
+            screenLock = null
+        }
     }
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
@@ -176,6 +196,10 @@ class MainActivity : FlutterActivity() {
             setMethodCallHandler { call, result ->
                 when (call.method) {
                     "start" -> {
+                        if (pendingCastRequest != null) {
+                            result.success(true)
+                            return@setMethodCallHandler
+                        }
                         pendingCastBitrateMbps = call.argument<Int>("bitrateMbps") ?: 8
                         pendingCastMaxFps = call.argument<Int>("maxFps") ?: 60
                         pendingCastMaxSize = call.argument<Int>("maxSize") ?: 1920
@@ -188,11 +212,14 @@ class MainActivity : FlutterActivity() {
                         } else {
                             mpm.createScreenCaptureIntent()
                         }
+                        castRequest = if (castRequest >= 0xfffe) 4091 else castRequest + 1
                         @Suppress("DEPRECATION")
-                        startActivityForResult(intent, REQ_MEDIA_PROJECTION)
+                        startActivityForResult(intent, castRequest)
+                        pendingCastRequest = castRequest
                         result.success(true)
                     }
                     "stop" -> {
+                        pendingCastRequest = null
                         PhoneCastService.stop(this@MainActivity)
                         result.success(true)
                     }
@@ -212,6 +239,11 @@ class MainActivity : FlutterActivity() {
         // Foreground service control (only used in Share Mode)
         MethodChannel(messenger, "screenconnect/service").setMethodCallHandler { call, result ->
             when (call.method) {
+                "keepScreenOn" -> {
+                    keepScreenOn(call.argument<Boolean>("enabled") == true,
+                        call.argument<Boolean>("background") == true)
+                    result.success(true)
+                }
                 "start" -> {
                     ScreenConnectService.start(this)
                     result.success(true)
@@ -439,6 +471,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        keepScreenOn(false, false)
+        pendingCastRequest = null
+        PhoneCastService.stop(this)
+        PhoneCastService.frameListener = null
+        PhoneCastService.stateListener = null
+        ScreenConnectService.stop(this)
         vdDisplayListener?.let { l ->
             runCatching {
                 (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.unregisterDisplayListener(l)
@@ -535,7 +573,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_MEDIA_PROJECTION) {
+        if (requestCode == pendingCastRequest) {
+            pendingCastRequest = null
             if (resultCode == Activity.RESULT_OK && data != null) {
                 PhoneCastService.start(
                     this,

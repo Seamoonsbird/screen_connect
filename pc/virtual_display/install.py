@@ -14,12 +14,17 @@ import glob
 import logging
 import os
 import subprocess
+import threading
+import time
 
 from . import vdd
 
 log = logging.getLogger("screenconnect.virtual_display.install")
 
 TOOLS_DIR_NAME = "tools"
+_INSTALL_GUARD = threading.Lock()
+_LAST_INSTALL_LAUNCH = 0.0
+_INSTALL_COOLDOWN_S = 20.0
 
 
 def _project_root() -> str:
@@ -40,29 +45,40 @@ def _version_key(path: str):
     return tuple(int(x) for x in m.group(1).split("."))
 
 
+# Prefer the version verified on the affected Windows host. Projection mode
+# can also cause cloning, independently of the installed driver version.
+_STABLE_VDD_VERSION = (0, 41)
+
+
 def find_installer() -> str | None:
     """Locate the vendored parsec-vdd installer exe in tools/ (any version;
-    highest wins)."""
+    the known-stable 0.41 wins when bundled, otherwise highest version)."""
     matches = glob.glob(os.path.join(_tools_dir(), "parsec-vdd-*.exe"))
-    return max(matches, key=_version_key) if matches else None
+    if not matches:
+        return None
+    return max(matches, key=lambda p: (
+        1 if _version_key(p)[:2] == _STABLE_VDD_VERSION else 0,
+        _version_key(p),
+    ))
 
 
 def detect() -> dict:
     """Driver state for the UI card: {'installed': bool, 'version': str,
     'installer': str | None}."""
-    installed = vdd._driver.status() == vdd.DEVICE_OK
+    status = vdd._driver.status()
+    installed = status not in (vdd.DEVICE_NOT_INSTALLED, vdd.DEVICE_INACCESSIBLE)
     version = ""
-    if installed:
+    if status == vdd.DEVICE_OK:
         try:
             if vdd._driver.open():
                 version = vdd._driver.version()
         except Exception:
             version = ""
-    return {"installed": installed, "version": version,
+    return {"installed": installed, "version": version, "status": status,
             "installer": find_installer()}
 
 
-def _run_elevated(cmd: list[str]) -> subprocess.Popen:
+def _run_elevated(cmd: list[str]) -> None:
     """Run cmd elevated via ShellExecuteW 'runas' (UAC prompt)."""
     exe, rest = cmd[0], cmd[1:]
     ret = ctypes.windll.shell32.ShellExecuteW(
@@ -70,22 +86,38 @@ def _run_elevated(cmd: list[str]) -> subprocess.Popen:
     if ret <= 32:
         raise OSError(f"elevation failed (code {ret})")
     log.info("elevated: %s", " ".join(cmd))
-    # elevated child is detached; nothing to wait on
-    return subprocess.Popen(rest if rest else [], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            creationflags=0x00000008)
+    # ShellExecuteW already launched the command. Its arguments (e.g. /S)
+    # are not a second executable.
 
 
 def install() -> None:
     """Install the driver. User-initiated only: elevates and runs the
     vendored installer silently (/S)."""
+    global _LAST_INSTALL_LAUNCH
     installer = find_installer()
     if not installer:
         raise FileNotFoundError(
             f"vendored installer not found: put parsec-vdd-*.exe into "
             f"{_tools_dir()}")
-    log.info("installing driver: %s /S", installer)
-    _run_elevated([installer, "/S"])
+    # The installer creates a new root-enumerated adapter on every launch.
+    # Multiple clicks while an elevated install is still in flight (or on a
+    # driver that is already healthy) used to leave duplicate VDD adapters
+    # behind and made the desktop flicker. Serialize and debounce launches.
+    with _INSTALL_GUARD:
+        now = time.monotonic()
+        status = vdd._driver.status()
+        if status == vdd.DEVICE_INACCESSIBLE:
+            raise RuntimeError("无法检查 Parsec VDD 状态，已取消安装以避免重复添加")
+        if status != vdd.DEVICE_NOT_INSTALLED:
+            log.info("Parsec VDD already installed; skipping duplicate installer launch")
+            return
+        if _LAST_INSTALL_LAUNCH and now - _LAST_INSTALL_LAUNCH < _INSTALL_COOLDOWN_S:
+            log.info("Parsec VDD installer was launched %.1fs ago; skipping duplicate launch",
+                     now - _LAST_INSTALL_LAUNCH)
+            return
+        log.info("installing driver: %s /S", installer)
+        _run_elevated([installer, "/S"])
+        _LAST_INSTALL_LAUNCH = time.monotonic()
 
 
 def uninstall() -> None:

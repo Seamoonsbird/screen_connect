@@ -106,6 +106,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   String imeMode = 'android';
   String phoneMirrorSource = 'scrcpy'; // 'scrcpy' | 'android_cast'
   bool phoneCastRunning = false;
+  Timer? _screenLease;
   int rdpPort = 3390;
   int moonlightHttpPort = 47989;
   int moonlightHttpsPort = 47984;
@@ -123,6 +124,22 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
   bool get isStreamingMode =>
       mode == ConnectMode.pcMirror || mode == ConnectMode.extend;
+
+  bool get canSendPhoneFrames => connected &&
+      (mode == ConnectMode.phoneMirror || mode == ConnectMode.share);
+
+  void _syncScreenAwake() {
+    _screenLease?.cancel();
+    _screenLease = null;
+    final active = connected && mode != ConnectMode.closed;
+    InputBridge.keepScreenOn(active, background: canSendPhoneFrames);
+    if (canSendPhoneFrames) {
+      // Renew the bounded Android lock while the session is alive.
+      _screenLease = Timer.periodic(const Duration(minutes: 2), (_) {
+        if (canSendPhoneFrames) InputBridge.keepScreenOn(true, background: true);
+      });
+    }
+  }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -241,7 +258,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
     // 6b. Native Android Phone Cast frames & state (MediaProjection single-app / full-screen)
     InputBridge.bindPhoneCastFrames((Uint8List pkt) {
-      if (connected && mode == ConnectMode.phoneMirror) {
+      if (canSendPhoneFrames) {
         ws.sendBinary(pkt);
       }
     });
@@ -264,7 +281,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       (raw) => _handleJson(jsonDecode(raw) as Map<String, dynamic>),
       onError: (Object e) {
         lastError = e.toString();
-        connected = false;
+        _connectionLost();
         _helloWait?.completeError(e);
         AppLogger.instance.error(_tag, 'ws json error', '$e');
         notifyListeners();
@@ -287,14 +304,16 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     });
 
     // 9. Socket close cleanup
-    ws.closedStream.listen((_) async {
-      if (!connected) return;
-      AppLogger.instance.error(_tag, 'connection lost', 'socket closed');
-      await _cleanupLocalMode();
-      connected = false;
-      mode = ConnectMode.closed;
-      notifyListeners();
-    });
+    ws.closedStream.listen((_) => _connectionLost());
+  }
+
+  Future<void> _connectionLost() async {
+    if (!connected) return;
+    AppLogger.instance.error(_tag, 'connection lost', 'socket closed');
+    connected = false;
+    mode = ConnectMode.closed;
+    await _cleanupLocalMode();
+    notifyListeners();
   }
 
   Future<void> _handleJson(Map<String, dynamic> data) async {
@@ -323,6 +342,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
         if (modeChanged) {
           AppLogger.instance.info(_tag, 'mode changed', '$prevMode -> $newMode');
           mode = newMode;
+          _syncScreenAwake();
           notifyListeners();
           try {
             await _onModeTransition(prevMode, newMode);
@@ -438,11 +458,15 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
       case 'phone_cast':
         final action = data['action']?.toString() ?? '';
         if (action == 'start') {
-          await InputBridge.startPhoneCast(
-            bitrateMbps: (data['bitrateMbps'] as num?)?.toInt() ?? 8,
-            maxFps: (data['maxFps'] as num?)?.toInt() ?? 60,
-            maxSize: (data['maxSize'] as num?)?.toInt() ?? 1920,
-          );
+          try {
+            await InputBridge.startPhoneCast(
+              bitrateMbps: (data['bitrateMbps'] as num?)?.toInt() ?? 8,
+              maxFps: (data['maxFps'] as num?)?.toInt() ?? 60,
+              maxSize: (data['maxSize'] as num?)?.toInt() ?? 1920,
+            );
+          } catch (e) {
+            await ws.sendJson({'t': 'phone_cast_state', 'state': 'error', 'msg': '$e'});
+          }
         } else if (action == 'stop') {
           phoneCastRunning = false;
           await InputBridge.stopPhoneCast();
@@ -538,7 +562,8 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _onModeTransition(String prev, String next) async {
-    if (prev == ConnectMode.phoneMirror && next != ConnectMode.phoneMirror) {
+    if ((prev == ConnectMode.phoneMirror || prev == ConnectMode.share) &&
+        next != ConnectMode.phoneMirror) {
       phoneCastRunning = false;
       await InputBridge.stopPhoneCast();
     }
@@ -624,6 +649,7 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _cleanupLocalMode() async {
+    _syncScreenAwake();
     _stopClipboardPoll();
     phoneCastRunning = false;
     await InputBridge.stopPhoneCast();
@@ -696,6 +722,14 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> triggerNativeAppCast() async {
     if (!connected) return;
+    if (mode == ConnectMode.share) {
+      if (phoneCastRunning) {
+        await InputBridge.stopPhoneCast();
+      } else {
+        await ws.sendJson({'t': 'phone_cast_request', 'source': 'android_cast'});
+      }
+      return;
+    }
     await pushStreamParams(newPhoneMirrorSource: 'android_cast');
     if (mode != ConnectMode.phoneMirror) {
       await requestMode(ConnectMode.phoneMirror);
@@ -746,10 +780,10 @@ class Session extends ChangeNotifier with WidgetsBindingObserver {
     if (connected && mode != ConnectMode.closed) {
       await ws.sendJson({'t': 'mode', 'mode': ConnectMode.closed});
     }
-    await _cleanupLocalMode();
-    await ws.disconnect();
     connected = false;
     mode = ConnectMode.closed;
+    await _cleanupLocalMode();
+    await ws.disconnect();
     notifyListeners();
   }
 

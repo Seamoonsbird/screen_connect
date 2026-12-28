@@ -590,6 +590,20 @@ class _ModeCard extends StatelessWidget {
                     : null,
               ),
             ),
+            if (connected && current != ConnectMode.closed) ...[
+              const SizedBox(height: 12),
+              const Text('协同期间保持亮屏，关闭模式或断开连接后恢复。'),
+            ],
+            if (connected && current == ConnectMode.share) ...[
+              const SizedBox(height: 12),
+              const Text('电脑窗口可拖到右侧虚拟屏。共享安卓应用后，仍可在手机上直接操作它。'),
+              const SizedBox(height: 8),
+              FilledButton.tonalIcon(
+                onPressed: session.triggerNativeAppCast,
+                icon: Icon(phoneCastRunning ? Icons.stop : Icons.cast, size: 18),
+                label: Text(phoneCastRunning ? '停止安卓投屏' : '共享安卓应用到电脑'),
+              ),
+            ],
             if (connected && current == ConnectMode.phoneMirror) ...[
               const SizedBox(height: 12),
               Wrap(

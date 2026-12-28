@@ -212,11 +212,11 @@ class ShareController:
                 self._on_error(f"共享模式创建虚拟屏失败：{exc}")
             return False
 
+        self._vdd = session
         dpi = int(getattr(self._settings, "pc_to_android_dpi", 0) or 0)
-        if dpi > 0 and dev.device:
+        if dev.device:
             set_display_dpi_scale(dev.device, dpi)
 
-        self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
         self._refresh_monitor_index()
         log.info("share: virtual display at (%s,%s) %sx%s (capture idx %s)",
@@ -336,6 +336,7 @@ class ShareController:
             self._sync_cross_state()
         else:
             # Fallback to recreate if driver rejected in-place rotation
+            self.leave()
             self.enter(w, h, rotation or 0)
 
     # ---- Bidirectional input focus mutex (last-focused device wins!) --------
@@ -744,14 +745,7 @@ class ShareController:
         if self._vdd is None:
             return
         try:
-            from virtual_display import device
-            dev = None
-            if self._vdd.driver_index is not None:
-                dev = device.find_vdd_display_by_driver_index(self._vdd.driver_index)
-            if dev is None:
-                attached = device.attached_vdd_displays()
-                if attached:
-                    dev = attached[0]
+            dev = self._vdd.current_display()
             if dev is not None and dev.width > 0 and dev.height > 0:
                 new_rect = (dev.x, dev.y, dev.width, dev.height)
                 if new_rect != self._vdd_rect:

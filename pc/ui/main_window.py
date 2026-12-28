@@ -187,7 +187,7 @@ class MainWindow(FluentWindow):
         self.host.stream_params_updated.connect(self._on_tablet_stream_params)
         self.host.moonlight_pin_reported.connect(self._on_tablet_moonlight_pin)
         self.host.phone_frame_received.connect(self._phone_win.feed_android_cast_frame)
-        self.host.phone_cast_state.connect(self._phone_win.on_android_cast_state)
+        self.host.phone_cast_state.connect(self._on_phone_cast_state)
         self.host.phone_cast_requested.connect(self._on_phone_source_switch)
         self.host.inject_fallback.connect(self.share.handle_inject_fallback)
         self.host.cleanup_android_vd.connect(self._on_cleanup_android_vd)
@@ -286,12 +286,9 @@ class MainWindow(FluentWindow):
         prev = self._mode
 
         # 1. Tear down previous mode cleanly
-        if prev == Mode.PHONE_MIRROR:
+        if prev in (Mode.PHONE_MIRROR, Mode.SHARE):
             self._close_all_continuity_windows()
-            if self._connected and self._phone_win.active_source == "android_cast":
-                self.host.send_json({"t": "phone_cast", "action": "stop"})
-            self._phone_win.stop_mirror()
-            self._phone_win.hide()
+            self._stop_phone_window()
         if prev in (Mode.PC_MIRROR, Mode.EXTEND):
             self._stop_stream_hosts()
         if prev == Mode.EXTEND:
@@ -599,7 +596,7 @@ class MainWindow(FluentWindow):
     def _on_device_screen_state(self, locked: bool, screen_on: bool) -> None:
         self._phone_locked = locked
         self._phone_screen_on = screen_on
-        if self._mode == Mode.PHONE_MIRROR:
+        if self._phone_win.active_source:
             self._phone_win.set_device_lock_state(locked, screen_on)
 
     def _poll_phone_lock_via_adb(self) -> None:
@@ -623,7 +620,41 @@ class MainWindow(FluentWindow):
 
         threading.Thread(target=work, daemon=True, name="adb-lock-poll").start()
 
+    def _stop_phone_window(self, *, notify: bool = True) -> None:
+        if notify and self._connected and self._phone_win.active_source == "android_cast":
+            self.host.send_json({"t": "phone_cast", "action": "stop"})
+        self._phone_win.stop_mirror()
+        self._phone_win.hide()
+        self.conn_page.set_share_cast_active(False)
+
+    def toggle_share_cast(self) -> None:
+        if self._mode != Mode.SHARE or not self._connected:
+            return
+        if self._phone_win.active_source:
+            self._stop_phone_window()
+        else:
+            self._on_phone_source_switch("android_cast")
+
+    def _on_phone_cast_state(self, data: dict) -> None:
+        self._phone_win.on_android_cast_state(data)
+        if (self._mode == Mode.SHARE and self._phone_win.active_source == "android_cast"
+                and data.get("state") in ("denied", "stopped", "error")):
+            self._stop_phone_window(notify=False)
+            if data.get("msg"):
+                InfoBar.warning("安卓投屏", str(data["msg"]), duration=4000, parent=self)
+
     def _on_phone_source_switch(self, source: str) -> None:
+        if self._mode == Mode.SHARE:
+            # Keep this app on the physical Android display. Never move it
+            # to a scrcpy virtual display or change standalone mirror settings.
+            if source == "android_cast" and self._connected and not self._phone_win.active_source:
+                try:
+                    self._enter_phone_mirror(force_source="android_cast")
+                    self.conn_page.set_share_cast_active(True)
+                except Exception as exc:
+                    self._stop_phone_window()
+                    InfoBar.error("安卓投屏失败", str(exc), duration=4500, parent=self)
+            return
         if source == "app_cast":
             source = "scrcpy"
         if source not in ("scrcpy", "android_cast", "auto"):
@@ -654,7 +685,9 @@ class MainWindow(FluentWindow):
         self._on_phone_source_switch(source)
 
     def _on_phone_window_closed(self) -> None:
-        if self._mode == Mode.PHONE_MIRROR:
+        if self._mode == Mode.SHARE:
+            self._stop_phone_window()
+        elif self._mode == Mode.PHONE_MIRROR:
             self.conn_page.select_mode(Mode.CLOSED.value)
             self.set_mode(Mode.CLOSED)
 
@@ -665,8 +698,7 @@ class MainWindow(FluentWindow):
             self.conn_page.select_mode(Mode.CLOSED.value)
             self.set_mode(Mode.CLOSED)
         else:
-            self._phone_win.stop_mirror()
-            self._phone_win.hide()
+            self._stop_phone_window()
         serial = self._usb_serial
         if not serial:
             serials = list_devices()
@@ -754,9 +786,9 @@ class MainWindow(FluentWindow):
             y=vdd_y,
         )
         dev = session.start()
+        self._vdd = session
         from virtual_display import device as vdd_dev
         vdd_dev.set_display_dpi_scale(dev.device, self.settings.pc_to_android_dpi)
-        self._vdd = session
         self._vdd_rect = (dev.x, dev.y, dev.width, dev.height)
         self._vdd_device_name = dev.device
         self._refresh_extend_monitor_index()
@@ -774,11 +806,6 @@ class MainWindow(FluentWindow):
                 session.stop()
             except Exception as exc:
                 log.error("extend: VDD removal failed: %s", exc)
-            try:
-                from virtual_display import vdd
-                vdd.force_remove_all()
-            except Exception:
-                pass
 
     def _refresh_extend_monitor_index(self) -> None:
         self._vdd_monitor = -1
@@ -811,6 +838,9 @@ class MainWindow(FluentWindow):
 
         if self._mode == Mode.SHARE:
             self.share.on_rotate(w, h, rot_deg)
+            if not self.share.is_live:
+                self.conn_page.select_mode(Mode.CLOSED.value)
+                self.set_mode(Mode.CLOSED)
             return
 
         if self._mode == Mode.EXTEND and self._vdd is not None:
@@ -846,11 +876,6 @@ class MainWindow(FluentWindow):
         w, h, _hz = self._resolve_vdd_target()
         if not self.share.enter(w, h, self._tablet_rotation):
             raise RuntimeError("虚拟显示器创建失败，请检查 Parsec VDD 驱动状态")
-        if self.share._vdd and self.share._vdd.info:
-            from virtual_display import device as vdd_dev
-            vdd_dev.set_display_dpi_scale(
-                self.share._vdd.info.device, self.settings.pc_to_android_dpi
-            )
 
     def _toggle_ime_proxy(self, visible: bool, text: str = "") -> None:
         self._ime_proxy.update_android_text(text)
@@ -1171,7 +1196,13 @@ class MainWindow(FluentWindow):
         # Push current mode & settings immediately
         self._push_mode_and_stream_config(None)
         if self._mode == Mode.SHARE:
-            self._enter_share()
+            try:
+                self._enter_share()
+                self.share.force_window_refresh()
+            except Exception as exc:
+                log.error("auto-start share on connect failed: %s", exc)
+                self.conn_page.select_mode(Mode.CLOSED.value)
+                self.set_mode(Mode.CLOSED)
         elif self._mode == Mode.PC_MIRROR:
             try:
                 info = self._start_pc_stream_for_mirror()
@@ -1196,8 +1227,7 @@ class MainWindow(FluentWindow):
         self.share.leave()
         self._leave_extend()
         self._close_all_continuity_windows()
-        self._phone_win.stop_mirror()
-        self._phone_win.hide()
+        self._stop_phone_window()
         self._mode = Mode.CLOSED
         self.conn_page.select_mode(Mode.CLOSED.value)
         self.conn_page.set_running_locked(False, Mode.CLOSED)
@@ -1304,7 +1334,7 @@ class MainWindow(FluentWindow):
         self.clipboard.stop()
         self._stop_stream_hosts()
         self._close_all_continuity_windows()
-        self._phone_win.stop_mirror()
+        self._stop_phone_window()
         self._leave_extend()
         self.share.leave()
         self._ime_proxy.hide()

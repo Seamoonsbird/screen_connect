@@ -8,6 +8,12 @@
 
 驱动安装包位于仓库 `tools/parsec-vdd-*.exe`（官方 Parsec 构建）。
 
+检测到现有适配器时跳过安装，设备异常时请先检查设备管理器。新安装优先选择随附的 0.41，已有驱动不会自动降级。若 Windows 把新屏挂在主屏的同一显示源上，程序会尝试切换系统投影到「扩展」。此设置可能影响其他外接屏。
+
+运行 `pc\.venv\Scripts\python.exe pc\tests\vdd_smoke.py` 可短暂创建并移除测试屏，检查主屏参数和残留。请先关闭正在用的 Parsec 虚拟屏。
+
+仅在确需处理重复适配器时，退出 ScreenConnect 和其他 Parsec 会话，在管理员 PowerShell 中运行 `.\tools\repair_vdd.ps1 -SkipRestart`。脚本会移除重复的 Parsec 适配器并保留一个正常设备。若没有可用设备，会先验证安装包签名，再移除异常设备并安装。最后执行硬件自检，省略 `-SkipRestart` 时还会在自检成功后启动 PC 端。
+
 - **GUI 方式（推荐）**：在 PC 主窗口「连接」页点击 **安装驱动** / **卸载驱动**（仅安装/卸载时触发一次 UAC，不联网）。
 - **CLI 方式**：
   ```powershell
@@ -27,7 +33,7 @@ from virtual_display import VirtualDisplaySession
 
 session = VirtualDisplaySession(width=2560, height=1600, hz=60)
 info = session.start()       # 建屏 + 放置在现有显示器最右侧 + 启动保活心跳
-session.rotate(90)           # 随安卓自动旋转原地切换方向 (0 / 90 / 180 / 270)
+session.rotate(1600, 2560, 90)  # 按安卓宽高同步横竖方向
 session.stop()               # 倒序移除虚拟屏并停止保活线程
 ```
 

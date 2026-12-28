@@ -510,7 +510,7 @@ class VDD:
                         ctypes.byref(ptype), buf, size.value,
                         ctypes.byref(size)):
                     raw = buf.raw.split(b"\x00")[0].decode(errors="replace")
-                    if raw == VDD_HARDWARE_ID:
+                    if raw.casefold() == VDD_HARDWARE_ID.casefold():
                         flags = ctypes.c_uint32(0)
                         problem = ctypes.c_uint32(0)
                         ret = cfgmgr32.CM_Get_DevNode_Status(

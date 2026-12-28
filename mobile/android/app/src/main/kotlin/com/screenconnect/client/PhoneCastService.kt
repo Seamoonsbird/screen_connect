@@ -104,7 +104,7 @@ class PhoneCastService : Service() {
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             Log.i(TAG, "MediaProjection stopped by system/user")
-            emitState(mapOf("state" to "stopped", "reason" to "projection_stopped"))
+            // onDestroy sends the single terminal event.
             stopSelf()
         }
 

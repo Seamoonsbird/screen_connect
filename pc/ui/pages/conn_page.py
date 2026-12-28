@@ -27,6 +27,7 @@ from qfluentwidgets import (
 from capture.dxgi_capture import enum_monitors
 from models import Mode
 from virtual_display import install as vdd_install
+from virtual_display import vdd
 
 
 def detect_local_ips() -> list[str]:
@@ -70,7 +71,7 @@ class ConnPage(QWidget):
         Mode.PHONE_MIRROR: "安卓设备镜像：将安卓设备画面投到 PC 无边框窗口，支持顶部「↗ 新窗口打开」流转",
         Mode.PC_MIRROR: "电脑镜像：将选中的 PC 显示器按原始比例投屏到安卓设备，支持手写笔、触控与滚轮",
         Mode.EXTEND: "拓展：创建自适应比例的 Parsec 虚拟屏并投屏到安卓设备，旋转时同步旋转虚拟屏",
-        Mode.SHARE: "共享：鼠标滑入虚拟屏穿透操控安卓设备，拖入虚拟屏的 Win 窗口悬浮展示，支持双端焦点互斥",
+        Mode.SHARE: "将电脑窗口拖到右侧虚拟屏，即可在安卓上操作。也可同时把安卓应用共享到电脑，手机仍能直接触控。",
     }
 
     def __init__(self, win) -> None:
@@ -119,6 +120,12 @@ class ConnPage(QWidget):
         self.hint = BodyLabel(self.MODE_HINTS[Mode.CLOSED], mode_card)
         self.hint.setWordWrap(True)
         ml.addWidget(self.hint)
+
+        self.share_cast_btn = PushButton("共享安卓应用到电脑", mode_card)
+        self.share_cast_btn.setVisible(False)
+        self.share_cast_btn.setEnabled(False)
+        self.share_cast_btn.clicked.connect(self._win.toggle_share_cast)
+        ml.addWidget(self.share_cast_btn)
 
         # Contextual protocol-type selector ONLY (detailed params remain in SettingsPage!)
         self.proto_box = QWidget(mode_card)
@@ -299,6 +306,7 @@ class ConnPage(QWidget):
             self.refresh_driver()
 
     def _update_mode_protocol_visibility(self, mode: Mode) -> None:
+        self.share_cast_btn.setVisible(mode == Mode.SHARE)
         if mode in (Mode.PC_MIRROR, Mode.EXTEND):
             self.proto_title_lbl.setText("选择串流协议（电脑 → 安卓设备）：")
             self.pc_proto_seg.setVisible(True)
@@ -331,8 +339,16 @@ class ConnPage(QWidget):
         try:
             st = vdd_install.detect()
         except Exception:
-            st = {"installed": False, "version": "", "installer": None}
-        if st["installed"]:
+            st = {"status": vdd.DEVICE_INACCESSIBLE}
+        if st["status"] == vdd.DEVICE_INACCESSIBLE:
+            self._set_colored(self.drv_value, "无法检查驱动状态", "#c0504d")
+            self.drv_install_btn.setEnabled(False)
+            self.drv_uninstall_btn.setEnabled(False)
+        elif st["installed"] and st["status"] != vdd.DEVICE_OK:
+            self._set_colored(self.drv_value, "驱动已存在但未正常运行，请检查设备管理器", "#c0504d")
+            self.drv_install_btn.setEnabled(False)
+            self.drv_uninstall_btn.setEnabled(not self._running_locked)
+        elif st["installed"]:
             ver = f"（v{st['version']}）" if st["version"] else ""
             self._set_colored(self.drv_value, f"已安装{ver}", "#21a366")
             self.drv_uninstall_btn.setEnabled(not self._running_locked)
@@ -457,7 +473,11 @@ class ConnPage(QWidget):
         label.setText(text)
         label.setStyleSheet(f"color: {color};")
 
+    def set_share_cast_active(self, active: bool) -> None:
+        self.share_cast_btn.setText("停止安卓投屏" if active else "共享安卓应用到电脑")
+
     def set_connected(self, connected: bool, name: str) -> None:
+        self.share_cast_btn.setEnabled(connected)
         if connected:
             self._set_colored(self.status_value, f"已连接 · {name}", "#21a366")
         else:

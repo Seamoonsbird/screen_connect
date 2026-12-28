@@ -92,9 +92,11 @@ ScreenConnect 将 **控制信令（WebSocket `:8765`）** 与 **高带宽主画�
 
 ### 3.4 手机原生投屏与 Moonlight 配对
 
-- **`phone_cast_cmd`（PC → Android）**：`{"t":"phone_cast_cmd","action":"start|stop","bitrateMbps":8,"maxFps":60,"maxSize":1920}`
+- **`phone_cast`（PC → Android）**：`{"t":"phone_cast","action":"start|stop","bitrateMbps":8,"maxFps":60,"maxSize":1920}`
 - **`phone_cast_state`（Android → PC）**：`{"t":"phone_cast_state","state":"started|stopped|denied|error","w":1080,"h":2400,"msg":""}`
 - **`phone_cast_request`（Android → PC）**：`{"t":"phone_cast_request","source":"scrcpy|android_cast"}`
+  - 在 `share` 中仅接受 `android_cast`。用户主动发起并在系统授权后，安卓沿同一 WebSocket 发送 `SSP1`，同时继续接收 `SSW1`。不改变模式、独立镜像设置或应用所在的显示屏。
+  - 电脑关窗发送 `phone_cast/stop`。安卓停止、拒绝或失败时，电脑收到 `phone_cast_state` 后只关闭安卓投屏窗口。离开共享模式时清理两路资源。
 - **`moonlight_pin`（Android → PC）**：`{"t":"moonlight_pin","pin":"1234","name":"ScreenConnect-Android"}`
 
 ### 3.5 全局双向剪贴板（非 `closed` 全模式）
